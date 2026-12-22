@@ -1,21 +1,71 @@
 # Deadheat
 
-**TODO: Add description**
+Parallel CI lanes that finish together, on any hardware.
 
-## Installation
+A static test split is fixed before the run, so it cannot know which lane
+lands on a slow machine. Deadheat lets each lane pull work at run time: a slow
+machine claims less often, and all lanes cross the line together.
 
-If [available in Hex](https://hex.pm/docs/publish), the package can be installed
-by adding `deadheat` to your list of dependencies in `mix.exs`:
+Status: early. The ExUnit adapter and a local file counter come first.
 
-```elixir
-def deps do
-  [
-    {:deadheat, "~> 0.1.0"}
-  ]
-end
-```
+## How it works
 
-Documentation can be generated with [ExDoc](https://github.com/elixir-lang/ex_doc)
-and published on [HexDocs](https://hexdocs.pm). Once published, the docs can
-be found at <https://hexdocs.pm/deadheat>.
+1. **Every lane builds the same batch list.** Each lane has the same inputs:
+   the test files and their recorded durations. The planner sorts the files
+   longest-first and cuts them into batches by time. The cut is deterministic,
+   so no plan is ever distributed.
+2. **Batches shrink.** Each batch targets a fixed share of the work still left,
+   by default `1 / (2 × lanes)`, down to a floor of a few seconds. Early
+   batches are large, the last ones tiny, so lanes finish within seconds of
+   each other.
+3. **Lanes share one counter.** "Give me the next batch" is an atomic
+   increment keyed by the run. A lane gets back 17, looks up batch 17 in its
+   own list and runs those files. A number past the last batch means the run
+   is done.
+4. **Lanes pull, nothing pushes.** A lane holds the batch it is running and
+   the next one. It claims another as soon as every file of the current batch
+   has started, so it never runs dry.
 
+For a 10-lane suite of about 11,000 files this is roughly 80 claims per run.
+
+## Safeguards
+
+- **List hash in the run key.** The key is the CI run, the attempt and a hash
+  of the batch list. A lane that built a different list lands on its own
+  counter instead of silently running the wrong files.
+- **Completeness check.** Each batch is marked done. A final step fails the
+  run if any batch was claimed but never finished, and names it.
+- **Replay.** Claims belong to a lane, not a machine. Restarting a lane reruns
+  exactly the batches it claimed and never touches the counter.
+- **One mode per run.** Whether a run pulls or falls back to a static split is
+  decided once, before the lanes start. A lane that loses the counter mid-run
+  fails loudly.
+
+## Parts
+
+| Part | What it does |
+| --- | --- |
+| Planner | Files and timings in, ordered batch list and its hash out |
+| Counter | Atomic claim, done markers and the per-lane claim log |
+| Runner adapter | Feeds claimed batches into a live test process; ExUnit first |
+| CI integration | Run key, credentials and the completeness gate |
+
+The counter is a behaviour. The first implementation is a local file, enough
+to prove the runner side. A shared store for real CI lanes follows.
+
+## ExUnit notes
+
+`mix test` already starts the runner with `ExUnit.async_run/0` and compiles
+test files into the running suite, so async modules can be streamed in. Demand
+is read from the formatter's `module_started` and `module_finished` events.
+Sync modules and async groups only run once loading has finished, so they are
+planned statically at first.
+
+## Milestones
+
+1. Planner, file counter and an ExUnit puller, tried locally on a real suite.
+2. A shared counter that separate CI machines can reach.
+3. Wired into a real workflow, measuring the gap between the fastest and the
+   slowest lane.
+4. Timing storage, so no weights file lives in the repository.
+5. Adapters for other test runners.

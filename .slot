@@ -1,0 +1,26 @@
+version = 1
+
+[project]
+name = "deadheat"
+github = "cosmic-byte-labs/deadheat"
+
+[tools]
+erlang = "29.1.2"
+elixir = "1.20.5-otp-29"
+
+[[cache]]
+path = "deps"
+manifests = ["mix.exs", "mix.lock"]
+
+[[cache]]
+path = "_build"
+optional = true
+manifests = ["mix.exs", "mix.lock"]
+invalidate = ["*/lib/deadheat"]
+
+[[setup]]
+name = "Elixir deps"
+run = "mix local.hex --force && mix local.rebar --force && mix deps.get && MIX_ENV=test mix deps.compile"
+
+[session]
+prompt = ["Deadheat is an Elixir library with no server or database; README.md holds the design. Check a change with `mix format --check-formatted`, `mix compile --warnings-as-errors` and `mix test`."]

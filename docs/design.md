@@ -18,6 +18,8 @@ choice and what is still open. The README is the short version.
 | Counter | The shared store. It hands out the next batch number atomically |
 | Run key | The counter's key: the CI run, the attempt and the hash of the batch list |
 | Claim | One atomic increment of the counter. The number returned is the batch to run |
+| Lease | The time limit on a claim. The lane renews it for as long as it is alive |
+| Orphaned batch | A batch that is not done and whose lease has run out |
 
 ## The problem
 
@@ -111,6 +113,7 @@ replayed against real timing data to see which give the smallest finish gap.
 1. Give every file a weight. A file with no recorded weight gets a default
    derived from the known ones.
 2. Sort longest-first, with the path as tie-break so the order is total.
+   Files that failed last time go ahead of all others (see Failures first).
 3. Walk down the list. Each batch takes files from the top until it reaches
    its target. Files cannot be split, so a file larger than the target forms a
    batch on its own.
@@ -118,6 +121,28 @@ replayed against real timing data to see which give the smallest finish gap.
 Sorting longest-first does two jobs. The big, indivisible files start early,
 while there is time to absorb them, and the smallest files land in the final
 small batches, where they fit naturally.
+
+### Failures first
+
+A developer who has pushed a fix wants to know one thing first: is the
+failure gone? The order of the batch list can answer that early, at almost no
+cost to balance.
+
+- The planner takes one more input: the files that failed in the last
+  finished run on the same branch.
+- Those files go to the front of the list, longest-first among themselves.
+  The rest follow, longest-first as before. The cut does not change.
+- The known failures therefore land in the first batches and start within
+  seconds of the first claim, not wherever their weight would have put them.
+- The failed set is an input like the weights. It comes from the same
+  snapshot (see Timings), so every lane sees the same set.
+- With no history the set is empty and the order is the usual one. This
+  covers a new branch and storage that cannot be reached. Nothing depends on
+  the failed set for correctness.
+
+Longest-first still holds inside each of the two groups. The large files of
+the second group start later than they otherwise would, but still long before
+the small batches at the end.
 
 ### Nothing is computed at claim time
 
@@ -141,13 +166,17 @@ and remembers who took which.
 
 | Operation | What it does |
 | --- | --- |
-| Claim | Atomic increment for a run key. Returns the batch number and records the lane and attempt that took it |
+| Claim | Atomic increment for a run key. Returns the batch number and records the lane and attempt that took it. Past the last batch it hands out orphaned batches (see Lost lanes) |
+| Renew | Extends the leases of every batch a lane holds |
+| Release | Gives back a lane's unfinished batches at once |
 | Done | Marks a batch as finished |
 | Claimed | The batch numbers one lane claimed, for replay |
 | Status | Which batches are claimed, done and missing, given the total |
 
 A lane compares the number it gets with the length of its batch list. A number
-past the end means the run is exhausted.
+past the end means every batch has been handed out once. The lane sends that
+length with each claim, so the counter knows where the list ends without
+knowing the plan.
 
 ### Where the counter lives
 
@@ -180,6 +209,10 @@ by the pull request. The design keeps that harmless: a stolen credential can
 only bump counters. That unbalances a run at worst, and the completeness check
 makes it visible as a failed run. The counter never holds code, file names or
 results.
+
+Leases do not change this. A credential that holds a lease without running
+the batch stalls the other lanes only until their wait limit (see Lost
+lanes), and the completeness check then fails the run.
 
 ## The runner adapter
 
@@ -225,7 +258,7 @@ loading is finished. Two ways to handle them:
 
 The first version pulls plain async files only and plans the rest statically.
 Sync pulling is added only if measurement shows the sync phase is where the
-remaining gap is.
+remaining gap is, or when lanes have to be fully disposable (see Lost lanes).
 
 ### Other runners
 
@@ -241,14 +274,67 @@ without forking them.
   died holding a batch shows up as claimed but not done.
 - **Replay.** A claim belongs to a lane and an attempt, not to a machine: a
   restarted lane lands on a new VM. Restarting a lane reruns exactly the
-  batches it claimed and never touches the counter, so the other lanes are
-  unaffected.
+  batches it still holds and never touches the counter, so the other lanes
+  are unaffected.
 - **Counter unreachable at the start.** The whole run uses a static split.
   The decision is made once per run, before the lanes start, because lanes
   that each chose their own fallback would skip files or run them twice.
 - **Counter lost mid-run.** The lane fails loudly. It does not switch splits.
-- **Later.** Batches left unfinished by a dead lane could be re-claimed by
-  lanes that are still running.
+- **Lost lanes.** Batches left unfinished by a dead lane are re-claimed by
+  the lanes that are still running. The next section describes how.
+
+### Lost lanes
+
+Preemptible machines are much cheaper than regular ones, but can vanish in
+the middle of a run. With a static split a lost lane takes its whole share of
+the suite with it. With pulling, a lost lane holds at most two batches, and
+the other lanes can finish them. That is what makes a lane disposable.
+
+- **Leases.** A claim is a lease, not a permanent grant. A lane renews all
+  its leases with one call, by default every 10 s, and a lease lasts 30 s. A
+  batch that is not done and whose lease has run out is orphaned. Renewals
+  are more calls than the claims themselves, and still few.
+- **Re-claiming.** Once every batch has been handed out, a claim hands out an
+  orphaned batch instead and moves it to the lane that asked. A claim then
+  has three answers: a batch number, "wait" (nothing to hand out, but batches
+  are still running) or "finished" (every batch is done).
+- **Lanes stay to the end.** A lane with nothing to claim waits until every
+  batch is done, so a batch orphaned late still finds a taker. In a healthy
+  run the wait is the finish gap, a few seconds. When a lane dies near the
+  end, the lease time comes on top.
+- **The wait has a limit.** A lane knows the predicted time of every
+  outstanding batch from its own list. It gives up after a multiple of that,
+  and the completeness check then names the batch.
+- **Release on notice.** Providers usually warn a machine shortly before
+  they take it. A lane that gets the signal releases its unfinished batches
+  at once, so nobody waits for the lease to run out.
+- **Double runs are harmless.** A lane presumed dead may only be slow or cut
+  off, and may finish a batch that another lane has taken. The first done
+  marker wins and the second is ignored. Each lane still fails on its own
+  test failures, so a failure in either copy fails the run.
+- **Replay follows ownership.** A re-claimed batch belongs to its new lane. A
+  restarted lane does not run it again.
+
+The lease time, the renewal interval and the wait limit are starting values,
+not tuned ones.
+
+What this does not cover:
+
+- **Statically planned files.** Sync modules and async groups are in no
+  batch in the first version, so no other lane can take them over. The static
+  share of a lost lane still needs that lane to be restarted. Fully
+  disposable lanes need sync work to be pulled too.
+- **Late batches on ExUnit.** A batch re-claimed after a lane has signalled
+  that loading is finished has to run as a further run in the same VM, like
+  pulled sync work. This is unproven.
+- **The lost job itself.** Re-claiming finishes the test work, but the lost
+  lane's CI job has still failed. Some CI systems retry a lost job by
+  themselves, others need a manual rerun. The restarted lane then reruns the
+  batches it had finished before it died, because a done marker does not say
+  whether a batch passed.
+- **Simple stores.** Leases need a store that knows the time and can move a
+  claim atomically. That is more than an increment, and it favours a server
+  of our own over the simpler stores listed under the counter.
 
 ## Timings
 
@@ -263,8 +349,12 @@ repository goes stale and is awkward to refresh.
 - The direction is for lanes to report per-file durations after each batch,
   and for the planner to fetch the latest snapshot, so no weights file lives
   in the repository.
+- Lanes report which files failed in the same call. A run's snapshot holds
+  the durations and the failed set of the last finished run on its branch
+  (see Failures first).
 - Every lane of a run must see the same snapshot. Its version belongs in the
-  run key, alongside the list hash.
+  run key, alongside the list hash. It is fixed once, before the lanes start,
+  in the same step that decides between pulling and a static split.
 
 ## As a product
 
@@ -281,11 +371,13 @@ A possible server API:
 
 | Endpoint | Purpose |
 | --- | --- |
-| `POST /runs/{run_key}/claim` | Atomic increment. Returns the batch number, or done past the last batch |
+| `POST /runs/{run_key}/claim` | Atomic increment. Returns a batch number, wait or finished |
+| `POST /runs/{run_key}/renew` | Extends the leases of a lane's batches |
+| `POST /runs/{run_key}/release` | Gives back a lane's unfinished batches |
 | `POST /runs/{run_key}/done` | Marks a batch complete |
 | `GET /runs/{run_key}/lanes/{lane}` | The batches a lane claimed, for replay |
 | `GET /runs/{run_key}/status` | Total, claimed, done and missing |
-| `GET` and `POST /suites/{suite}/timings` | The latest per-file durations |
+| `GET` and `POST /suites/{suite}/timings` | The latest per-file durations and failed files |
 
 How it differs from what exists:
 
@@ -319,6 +411,15 @@ over time.
 - Whether sync files and async groups need pulling at all.
 - Whether the planner should be a shared native core from the start, or be
   ported once the ExUnit side is proven. It is Elixir for now.
+- Whether a done marker should say if the batch passed. A restarted lane
+  could then skip the batches that passed, and the completeness check could
+  judge the run even when a lane's job was lost. But the counter would hold
+  results, which the trust section rules out today.
+- Whether timing and failure history can key files by a hash of the path, so
+  the server holds no file names. The "private by design" claim depends on
+  it once timings are stored.
+- Whether ExUnit can run a batch that is re-claimed after loading has
+  finished.
 
 ## Milestones
 
@@ -326,5 +427,8 @@ over time.
 2. A shared counter that separate CI machines can reach.
 3. Wired into a real workflow, measuring the gap between the fastest and the
    slowest lane against the numbers above.
-4. Timing storage, so no weights file lives in the repository.
-5. Adapters for other test runners.
+4. Timing and failure storage, so no weights file lives in the repository
+   and known failures run first.
+5. Re-claiming batches from lost lanes, so lanes can run on preemptible
+   machines.
+6. Adapters for other test runners.

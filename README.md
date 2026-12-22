@@ -67,5 +67,8 @@ planned statically at first.
 2. A shared counter that separate CI machines can reach.
 3. Wired into a real workflow, measuring the gap between the fastest and the
    slowest lane.
-4. Timing storage, so no weights file lives in the repository.
-5. Adapters for other test runners.
+4. Timing and failure storage, so no weights file lives in the repository
+   and known failures run first.
+5. Re-claiming batches from lost lanes, so lanes can run on preemptible
+   machines.
+6. Adapters for other test runners.

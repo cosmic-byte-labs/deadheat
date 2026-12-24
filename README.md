@@ -22,21 +22,23 @@ Status: early. The ExUnit adapter and a local file counter come first.
    increment keyed by the run. A lane gets back 17, looks up batch 17 in its
    own list and runs those files. A number past the last batch means the run
    is done.
-4. **Lanes pull, nothing pushes.** A lane holds the batch it is running and
-   the next one. It claims another as soon as every file of the current batch
-   has started, so it never runs dry.
+4. **Lanes pull, nothing pushes.** A lane keeps its test slots full and a
+   small backlog of loaded modules behind them. It claims another batch when
+   the backlog runs low, so it never runs dry.
 
 For a 10-lane suite of about 11,000 files this is roughly 80 claims per run.
 
 ## Safeguards
 
-- **List hash in the run key.** The key is the CI run, the attempt and a hash
-  of the batch list. A lane that built a different list lands on its own
-  counter instead of silently running the wrong files.
+- **List hash on every claim.** The first claim of a run records the hash of
+  the batch list. A lane that built a different list is refused at its first
+  claim, before it runs anything.
+- **One run key, kept across retries.** A setup step before the lanes makes
+  the key. A retried lane finds its earlier claims under the same key.
 - **Completeness check.** Each batch is marked done. A final step fails the
   run if any batch was claimed but never finished, and names it.
-- **Replay.** Claims belong to a lane, not a machine. Restarting a lane reruns
-  exactly the batches it claimed and never touches the counter.
+- **Replay.** Batches belong to a lane, not a machine. A restarted lane
+  reruns the batches it holds that did not pass.
 - **One mode per run.** Whether a run pulls or falls back to a static split is
   decided once, before the lanes start. A lane that loses the counter mid-run
   fails loudly.

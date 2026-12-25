@@ -4,9 +4,11 @@ Deadheat makes parallel CI lanes finish together. Each lane pulls batches of
 test files at run time from a shared store, so a slow machine takes less
 work and no lane is left running long after the others.
 
-It is a library and one Redis. The library is a test dependency of the
-project. The Redis is the shared memory between the lanes of a run and
-between runs. There is no server program of our own.
+It is a library, a small program and one Redis. The library is a test
+dependency of the project and runs inside the test jobs. The program plans
+a run before the lanes start and checks it afterwards. The Redis is the
+shared memory between the lanes of a run and between runs. There is no
+server of our own.
 
 This document explains the problem, the design, the reasons behind each
 choice and what is still open. The README is the short version.
@@ -20,9 +22,11 @@ choice and what is still open. The README is the short version.
 | Batch | A group of test files that a lane claims and runs as one unit |
 | Plan | The ordered list of all batches for a run. The start step cuts it once and stores it |
 | Store | The Redis. It holds the history, and for each run the plan and who holds which batch |
-| Start step | The work done once per run before the lanes start: decide the mode, cut the plan, run the gate |
-| Gate | Running last time's failed files in the start step, so a run that still fails never starts its lanes |
-| End step | The check after the lanes that every batch is done |
+| Program | `deadheat`, one self-contained executable with the commands `start` and `check`. It needs nothing installed on the machine |
+| Start step | `deadheat start`, once per run before the lanes: decide the mode and cut the plan |
+| End step | `deadheat check`, once after the lanes: fail the run unless every batch is done |
+| Gate | An optional step between the start step and the lanes that runs last time's failed files, so a run that still fails never starts its lanes |
+| Stop | What the store records when a file that failed last time fails again. Lanes then get no more batches |
 | Run key | The store's key for one run. The start step makes it, and it stays the same when a lane is retried |
 | Claim | One atomic request for work. The answer is a batch and its files |
 | Lease | The time limit on a claim. The lane renews it for as long as it is alive |
@@ -70,9 +74,11 @@ took, which is what the next run's plan is cut from.
 
 1. **Start step, once.** It checks that the store can be reached, makes the
    run key, lists the test files, reads durations and last time's failures,
-   and cuts the plan. If the failed files are few, it runs them itself (see
-   The gate). It writes the plan to the store.
-2. **The lanes start.** Each starts the test runner and claims a batch.
+   cuts the plan and writes it to the store. Last time's failed files are
+   the first batches.
+2. **The lanes start.** Each starts the test runner and claims a batch. If
+   a file that failed last time fails again, the run is stopped: lanes get
+   no more batches (see Failures first).
 3. **A lane runs its batch** and claims the next one when it has room.
 4. **After each batch** the lane marks it done, with pass or fail, and
    writes the duration of each file.
@@ -175,41 +181,70 @@ was keeping file names off a hosted server, which is no longer a goal.
 ### Failures first
 
 A developer who has pushed a fix wants to know one thing first: is the
-failure gone? Files that failed in the branch's last run are therefore
-handled before everything else, in one of two ways.
+failure gone? Files that failed in the branch's last run are therefore run
+before everything else.
 
-The failed set is first reduced to files that still exist. A file that was
-deleted or renamed since it failed is dropped from the set.
+**Cut first, into small batches.**
 
-**The gate.** When the failed files are predicted to take less than a limit
-(default 60 s), the start step runs them itself, before any lane exists.
-
-- If one fails again, the start step fails and the lanes never start. One
-  runner gives the answer, not ten. This matters most where runners are
-  limited and shared with other work.
-- If all pass, they are left out of the plan and the lanes start.
-- The gate is an ordinary test run of named files, so it covers sync and
-  grouped files too.
-- The gate writes its results to the store as a lane does: pass or fail and
-  the duration of each file, also when the gate fails. A file that passed
-  leaves the failed set there and then.
-- It needs a start step that can run tests: compiled test code and the
-  services the tests need. Where a job before the lanes already has that,
-  the gate is free. Otherwise it can be switched off.
-
-**Small batches.** When the failed files would take longer than the limit, or
-the gate is off, they go to the lanes.
-
-- They are cut on their own, ahead of everything else, at the floor size.
-  A batch is then usually one or a few files.
+- The failed set is first reduced to files that still exist. A file that
+  was deleted or renamed since it failed is dropped from the set.
+- The failed files are cut on their own, ahead of everything else, at the
+  floor size. A batch is then usually one or a few files.
 - Each lane's first claim gets one of these, so the failed files run on all
   lanes at once and report within the first seconds of testing.
 - A sync or grouped file that failed stays in its lane's fixed share in the
   first version and is not moved forward.
 
-What neither catches: a test that fails only next to certain other tests, or
-only sometimes. It can pass here and fail later in a lane, as it could
-before.
+**The stop rule.** When a file from the failed set fails again, the lane
+tells the store and the store stops the run.
+
+- Every later claim is answered "stopped". A lane finishes the modules it
+  is running, takes nothing new and exits with the result of its own tests.
+- The end step fails the run and names the file.
+- Only a repeat failure stops a run: the file failed in the branch's last
+  run and fails again now. A first failure never does, so one flaky test
+  does not cut a run short.
+- A stop holds for the attempt it happened in. When lanes are restarted,
+  the first claim from the new attempt clears it and the run goes on from
+  where it stopped.
+- It can be switched off, for teams that want every run to report every
+  failure.
+
+The lanes have all started by then and have paid their setup. What the stop
+saves is the rest of the test time, and it delays nothing when the fix
+worked.
+
+**The gate, off by default.** The gate runs the failed batches on one
+machine before any lane exists.
+
+- It is a command of the library, not of the program, because it has to
+  run tests. It runs after the start step and before the lanes.
+- It acts as a lane that claims only the failed batches. It runs them,
+  marks them done and writes their results and durations like any lane.
+- If one fails again, the gate fails and the lanes never start. One runner
+  gives the answer, not ten. This matters most where runners are limited
+  and shared with other work.
+- If all pass, the batches are already done and the lanes start with the
+  rest.
+- When the failed batches are predicted to take longer than a limit
+  (default 60 s), the gate does nothing and leaves them to the lanes.
+- It is an ordinary test run of named files, so it could cover sync and
+  grouped files too. That is not in the first version.
+
+The gate is only worth switching on where a job that can already run tests
+sits in front of the lanes: test code compiled, and the services the tests
+need, such as a database. There it costs its own test time and nothing
+else.
+
+In a workflow whose lanes start straight away and build for themselves, a
+gate needs a job of its own. That job pays the full setup before its first
+test, and the lanes pay it again. Measured on the suite this started from,
+setup was 1.5 to 2 minutes per job, so every run after a failure would
+start its tests that much later. The stop rule is the better fit there.
+
+What none of this catches: a test that fails only next to certain other
+tests, or only sometimes. It can pass early and fail later in a lane, as it
+could before.
 
 ### Files are not split
 
@@ -252,14 +287,17 @@ store's own clock, never from a lane's.
 
 | Operation | What it does |
 | --- | --- |
-| Claim | Hands out one batch and records the lane that holds it. Answers with a batch and its files, "wait" or "finished" |
+| Claim | Hands out one batch and records the lane that holds it. Answers with a batch and its files, "wait", "finished" or "stopped" |
 | Renew | Extends the leases of the batches a lane holds |
 | Release | Gives back a lane's unfinished batches at once |
 | Done | Marks a batch as finished, with pass or fail |
+| Stop | Records that the run is stopped, with the file and the attempt |
 | Held | The batches one lane holds and their markers, for replay |
 | Status | Which batches are held, done and missing |
 
-A claim is answered in this order:
+A claim is answered "stopped" when the run is stopped in the caller's
+attempt. A claim from a later attempt clears the stop. Otherwise it is
+answered in this order:
 
 1. An orphaned batch, when there is one (see Lost lanes).
 2. Otherwise the next batch that has never been handed out.
@@ -285,6 +323,53 @@ Rules for the other operations:
   those. On ExUnit a file that was already loaded in a VM is silently not
   loaded again, so handing the same lane its own batch would run nothing.
 
+### The program
+
+The start step and the end step run on machines that only plan and check.
+In many workflows that is a small job with no Elixir on it and no compiled
+project. So both are commands of one program, `deadheat`, written in Go and
+shipped as a single executable.
+
+- **Nothing to install.** The workflow downloads one file, pinned to a
+  version and a checksum. No language runtime is set up to run it.
+- **It never loads the project.** It reads file paths and talks to the
+  store. It does not run tests and does not hand out batches.
+- **The same program serves every test runner.** A team on another
+  language does not need Elixir to plan a run.
+- **It should take a second or two.** The work is one download, a listing
+  of the test folder, two or three calls to the store that move about a
+  megabyte each way, and a sort. This is an estimate, not a measurement.
+  The job's own checkout takes far longer than the step.
+
+`deadheat start`:
+
+1. Checks that the store can be reached. If not, it prints the mode
+   "static" and ends.
+2. Takes the test files of this run: from patterns it is given, by default
+   `test/**/*_test.exs`, or from a list on standard input when the workflow
+   has already selected the files.
+3. Reads the durations, the kind of each file and the branch's failed set.
+4. Cuts the plan and writes it to the store under the run key.
+5. Prints the run key and the mode, pull or static, for the lanes.
+
+`deadheat check` is the end step (see Failure handling).
+
+The library keeps everything that runs inside a test job: claiming, the
+runner adapter, writing results, the static split, the gate and the setup
+task.
+
+What the two share is the layout of the data in the store, and nothing
+else. The plan carries the layout's version, and a lane that finds a
+version it does not know fails with a message to update. The static split
+is computed by the lanes alone, so that rule exists once.
+
+The cost is two codebases in two languages, released together.
+
+Why Go: the program is small, Go builds one executable for every platform
+from one machine, and it has a mature Redis client. Rust would do as well.
+Elixir was the first choice and was dropped because it needs the Erlang
+runtime set up in the job before it can run.
+
 ### The run key and the start step
 
 The start step runs once, before the lanes, and passes two things to them as
@@ -299,21 +384,14 @@ outputs are reused; when everything is rerun, it runs again and makes a new
 key. This is how GitHub Actions behaves, and it has to be confirmed for each
 CI system. The end step needs the same two outputs.
 
-Where the start step runs is a choice in the workflow file. It is one
-command either way.
-
-| Where | Extra runner | Delay per run | Gate possible |
-| --- | --- | --- | --- |
-| Inside a job that already runs before the lanes, such as a build job | No | None | Yes |
-| In a new job before the lanes | One, briefly | Boot and checkout, plus a compile when the gate is on | Yes |
-
-"None" in the first row holds only if that job can already run tests: test
-code compiled, and the services the tests need, such as a database.
+The start step is one command in any job that runs before the lanes. It
+needs a checkout and the store credential, and takes seconds. A workflow
+that already has a planning job puts it there; otherwise it gets a small
+job of its own.
 
 A third way is not designed: no start step, with the first lane to reach the
-store cutting the plan. It saves the job, but it cannot gate, and a lane
-cannot tell a retry of itself from a rerun of the whole run, so it has no
-safe run key.
+store cutting the plan. It saves the job, but a lane cannot tell a retry of
+itself from a rerun of the whole run, so it has no safe run key.
 
 ### Why Redis
 
@@ -472,7 +550,13 @@ loading is finished. Two ways to handle them:
 
 The first version pulls plain async files only. The start step divides the
 rest into one fixed share per lane and stores the shares in the plan. A
-share is marked done like a batch, but only its own lane can take it. Sync
+share is marked done like a batch, but only its own lane can take it.
+
+The start step does not read test files, so it takes each file's kind
+(async, sync or grouped) from the store, where the lanes record it with the
+durations. A file with no record is planned as async. A wrong kind costs
+balance, not correctness: ExUnit runs the file by what the file says, in
+the lane that loaded it. Sync
 pulling is added only if measurement shows the sync phase is where the
 remaining gap is, or when lanes have to be fully disposable (see Lost
 lanes).
@@ -484,11 +568,9 @@ pytest-xdist, a custom runner for Jest, a queue loop for RSpec. This is most
 of the work of supporting a new language, and some runners may not allow it
 without forking them.
 
-The planner and the store scripts exist once. An adapter for another
-language needs a client for the store operations, a way to list its test
-files for the start step, and the runner integration. How it gets the start
-step itself is open: a port, or the Elixir one shipped as a standalone
-program.
+The planner, the program and the store scripts exist once. An adapter for
+another language needs a client for the store operations, the static
+split, and the runner integration.
 
 ## Failure handling
 
@@ -496,9 +578,9 @@ program.
   end step asks for the status and fails the run if any is missing, naming
   it. A lane that died holding a batch shows up as held but not done.
 - **The end step runs only for a pulled run.** In static mode there is no
-  plan to check and it passes. When the start step failed, at the gate or
-  otherwise, it does not run. An empty plan or an empty fixed share counts
-  as done.
+  plan to check and it passes. When the start step or the gate failed, it
+  does not run. An empty plan or an empty fixed share counts as done. A
+  stopped run fails, with the file that stopped it.
 - **A lane's own exit code judges its tests.** A lane fails when any test it
   ran failed. The pass or fail on a done marker never turns a red run green;
   it only saves work on a retry.
@@ -586,11 +668,10 @@ The weights have to come from somewhere, and a file committed to the
 repository goes stale and is awkward to refresh. So the lanes write what
 they measure to the store, and the start step reads it.
 
-- **Durations are the only input that is not in the source.** Whether a file
-  is async, sync or grouped can be read from the file itself, and that
-  classification was where most of the staleness came from.
 - **Written after each batch.** The lane writes the duration of each file it
-  ran and whether it failed.
+  ran, whether it failed, and its kind: async, sync or grouped. The kind
+  was where most of the staleness of the old weights file came from. The
+  lane knows it for certain, because ExUnit has just run the file.
 - **Smoothed.** A file's stored weight moves a third of the way towards each
   new measurement, so one odd run does not distort it. The fraction is a
   starting value. The store does the update in one script, so two runs
@@ -603,9 +684,9 @@ they measure to the store, and the start step reads it.
   so a new branch still gets weights.
 - **Failures are tracked per file.** A file joins its branch's failed set
   when it fails and leaves when it passes. A file that did not run, because
-  the run was cancelled or stopped at the gate, stays as it was. When two
-  runs of one branch overlap, an older run that finishes last can put a
-  fixed file back. That costs one extra gate run and is accepted.
+  the run was cancelled or stopped, stays as it was. When two runs of one
+  branch overlap, an older run that finishes last can put a fixed file
+  back. That file is then run first once more, which is accepted.
 - **Stale entries are harmless.** Weights of deleted or renamed files stay
   in the suite durations. They are small, never read, and not yet pruned.
 - **Keyed by file path.** The store holds paths as the lane sends them,
@@ -652,8 +733,8 @@ run for teams that want that.
 2. **Seeds the durations with a recording run.** It runs the suite once the
    ordinary way, without pulling, with Deadheat's formatter attached, and
    writes the duration of each file to the store.
-3. **Prints what to add to the CI workflow.** The start step, the lane
-   command and the end step.
+3. **Prints what to add to the CI workflow.** Fetching the program, the
+   start step, the lane command and the end step.
 
 Notes:
 
@@ -669,15 +750,16 @@ Notes:
 ## What it is and what exists
 
 Deadheat is meant to be something a team adds and runs for itself: a
-package on Hex and a Redis. Publishing it as open source is likely and not
-decided. A hosted service is not planned.
+package on Hex, a program to download and a Redis. Publishing it as open
+source is likely and not decided. A hosted service is not planned.
 
 | Part | What it is |
 | --- | --- |
+| Program | `deadheat start` and `deadheat check`, in Go. Holds the planner |
 | Planner | Files and weights in, plan out. Runs in the start step |
 | Store | The interface to Redis and the scripts behind each operation. A local file store for trying things on one machine |
 | Runner adapter | Feeds claimed batches into a live test process. ExUnit first |
-| Mix tasks | The start step, the lane run, the end step and setup |
+| Mix tasks | The lane run, the gate and setup |
 
 How it differs from what exists:
 
@@ -707,6 +789,8 @@ the hard part, and the use of timing history in the cut.
 - It sits in a team's critical CI path. The fallback rule has to be
   unambiguous and the store has to be dependable.
 - A lane's store credential is usable by pull-request code (see Trust).
+- The program and the library are two codebases that must agree on the
+  store's data layout.
 - A lane runs what the plan names. If a lane checked out a different commit
   than the start step, a test file only it has is never run. Checking out
   the run's own commit everywhere prevents this.
@@ -722,21 +806,26 @@ the hard part, and the use of timing history in the cut.
 - Whether a suite's `after_suite` callbacks tolerate a further run in the
   same VM.
 - How large the backlog of unstarted modules should be.
-- The gate's time limit, and whether the gate should be on by default.
+- The gate's time limit.
+- Whether stopping on a repeat failure is right as the default, and whether
+  clearing a stop on a restart is what teams expect.
+- Whether planning a file with no recorded kind as async is good enough on
+  a first run, where every file is unknown.
 - How long a run's plan and state are kept, against the memory they take.
 - Whether the static fallback should use durations saved in the CI cache,
   to be more even than a split by file count.
-- How an adapter in another language gets the start step.
 
 ## Milestones
 
 1. Planner, file store and an ExUnit puller, tried locally on a real suite.
-2. The Redis store, with the start step and the end step. Weights still
-   come from the existing weights file.
+2. The Redis store and the program, with the start step and the end step.
+   The planner moves into the program. Weights are loaded into the store
+   once from the existing weights file.
 3. Wired into a real workflow, measuring the gap between the fastest and the
    slowest lane against the numbers above.
 4. History in the store, so no weights file lives in the repository.
-   Failures first, with the gate. The setup task with its recording run.
+   Failures first, with the stop rule and the gate. The setup task with
+   its recording run.
 5. Leases and re-claiming batches from lost lanes, so lanes can run on
    preemptible machines.
 6. Adapters for other test runners.

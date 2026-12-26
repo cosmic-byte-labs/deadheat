@@ -95,14 +95,25 @@ pub fn plan(
         });
     }
 
+    let shares = share_out(fixed, lanes);
+    let divisor = divisor.max(leveling_divisor(&shares, floor_ms));
     let mut batches = cut(failed_first, true, |_| floor_ms);
     batches.extend(cut(rest, false, |remaining| {
         floor_ms.max(remaining / divisor)
     }));
-    Plan {
-        batches,
-        shares: share_out(fixed, lanes),
-    }
+    Plan { batches, shares }
+}
+
+/// A lane whose share is heavier than others leaves them the end of the queue
+/// (see `docs/store.md`), but can only stop between two batches. All lanes with
+/// a lighter share together have to catch up by `behind` ms. Cutting the work
+/// for that into `behind / floor_ms` batches keeps each near `floor_ms` of a
+/// lane's time, however many files a lane runs at once.
+fn leveling_divisor(shares: &[Share], floor_ms: u64) -> NonZeroU64 {
+    let weights = || shares.iter().map(|share| share.predicted_ms);
+    let heaviest = weights().max().unwrap_or(0);
+    let behind: u64 = weights().map(|ms| heaviest - ms).sum();
+    NonZeroU64::new(behind / floor_ms.max(1)).unwrap_or(NonZeroU64::MIN)
 }
 
 /// The middle value; for an even count the mean of the two middle values,
@@ -385,6 +396,36 @@ mod tests {
         );
         let first = plan_with_defaults(&[sync("a", 1)], &[], 3).shares;
         assert_eq!(first, [share(&["a"], 101), share(&[], 0), share(&[], 0)]);
+    }
+
+    /// Shares of 231, 65, 65 and 65 s: the other lanes are 498 s behind. A lane
+    /// that runs 4 files at a time stops when 4 x 498 s of files are left, and
+    /// one that runs 16 when 16 x 498 s are.
+    #[test]
+    fn batches_are_small_where_a_lane_with_a_heavy_share_stops() {
+        let mut files: Vec<File> = (0..9000).map(|i| pulled(&i.to_string(), 900)).collect();
+        let heavy = |name, ms| file(name, ms, Some(Kind::Sync));
+        files.extend([heavy("s1", 230_900), heavy("s2", 64_900)]);
+        files.extend([heavy("s3", 64_900), heavy("s4", 64_900)]);
+        let plan = plan_with_defaults(&files, &[], 4);
+
+        let mut left = 9_000_000;
+        for batch in &plan.batches {
+            for cases in [4, 16] {
+                let stops = cases * 498_000;
+                if left - batch.predicted_ms <= stops && stops < left {
+                    let wall = batch.predicted_ms / cases;
+                    assert!((4000..=5100).contains(&wall), "{wall} ms");
+                }
+            }
+            left -= batch.predicted_ms;
+        }
+        assert_eq!(left, 0);
+
+        // With even shares nothing changes: an eighth of what is left.
+        files.truncate(9000);
+        let plan = plan_with_defaults(&files, &[], 4);
+        assert_eq!(plan.batches[0].predicted_ms, 9_000_000 / 8);
     }
 
     /// Durations of 0 ms leave only what loading costs.

@@ -17,7 +17,7 @@ Status: early. The ExUnit adapter and a local file counter come first.
 2. **Batches shrink.** Each batch targets a fixed share of the work still left,
    by default `1 / (2 × lanes)`, down to a floor of a few seconds. Early
    batches are large, the last ones tiny, so lanes finish within seconds of
-   each other.
+   each other. Uneven fixed work (see 5) makes the batches smaller.
 3. **Lanes share one counter.** "Give me the next batch" is an atomic
    increment keyed by the run. A lane gets back 17, looks up batch 17 in its
    own list and runs those files. A number past the last batch means the run
@@ -25,8 +25,14 @@ Status: early. The ExUnit adapter and a local file counter come first.
 4. **Lanes pull, nothing pushes.** A lane holds the batch it is running and
    the next one. It claims another as soon as every file of the current batch
    has started, so it never runs dry.
+5. **A lane with more fixed work pulls less.** Sync files cannot be pulled, so
+   each lane gets a fixed share of them. A lane whose share is heavier than the
+   others' stops claiming early and leaves them enough work to end when it does.
+   After its share it claims again, so nothing is left behind when the other
+   lanes are slow or gone.
 
-For a 10-lane suite of about 11,000 files this is roughly 80 claims per run.
+For a 10-lane suite of about 11,000 files with even fixed shares this is roughly
+80 claims per run.
 
 ## Safeguards
 
@@ -60,6 +66,11 @@ test files into the running suite, so async modules can be streamed in. Demand
 is read from the formatter's `module_started` and `module_finished` events.
 Sync modules and async groups only run once loading has finished, so they are
 planned statically at first.
+
+A lane that claims again after its fixed share runs those files as a second
+suite in the same VM. The log then has two ExUnit summaries, and a formatter that
+writes a report file may keep only the second. `ExUnit.after_suite/1` callbacks
+run once, after both.
 
 ## Milestones
 

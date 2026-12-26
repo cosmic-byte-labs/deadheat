@@ -58,11 +58,27 @@ defmodule Deadheat.StoreTest do
     assert Store.format_error(reason) =~ "update deadheat"
   end
 
-  test "reads the share of a lane", %{conn: conn, run_key: run_key} do
+  test "reads all shares and the predictions", %{conn: conn, run_key: run_key} do
+    Seed.run(conn, run_key, [batches_ms: [900, 800], shares_ms: [70, 0]] ++ @two_batches)
+
+    assert Store.fetch_shares(conn, run_key, 2) ==
+             {:ok,
+              [%{files: ["test/s_test.exs"], predicted_ms: 70}, %{files: [], predicted_ms: 0}]}
+
+    assert Store.fetch_shares(conn, run_key, 3) == {:error, :share_not_found}
+    assert Store.fetch_predictions(conn, run_key) == {:ok, [900, 800]}
+
+    Redix.command!(conn, ["RPUSH", key(run_key, "plan"), "{}"])
+    assert Store.fetch_predictions(conn, run_key) == {:error, {:malformed, "batch"}}
+  end
+
+  test "a lane that stops at a limit leaves the rest to be claimed", context do
+    %{conn: conn, run_key: run_key} = context
     Seed.run(conn, run_key, @two_batches)
-    assert Store.fetch_share(conn, run_key, 1) == {:ok, ["test/s_test.exs"]}
-    assert Store.fetch_share(conn, run_key, 2) == {:ok, []}
-    assert Store.fetch_share(conn, run_key, 3) == {:error, :share_not_found}
+    assert Store.claim(conn, run_key, 1, 0) == {:ok, :finished}
+    assert Store.claim(conn, run_key, 1, 1) == {:ok, @batch_0}
+    assert Store.claim(conn, run_key, 1, 1) == {:ok, :finished}
+    assert Store.claim(conn, run_key, 1, 2) == {:ok, @batch_1}
   end
 
   test "hands out each batch once, in order", %{conn: conn, run_key: run_key} do

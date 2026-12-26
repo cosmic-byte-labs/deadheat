@@ -30,7 +30,8 @@ defmodule Deadheat.Test.Seed do
   Writes a run. `batches` are lists of files, `shares` one list per lane.
 
   `files` are the files that start found, by default those of the plan. `without`
-  names fields to leave out of the run's description.
+  names fields to leave out of the run's description. `batches_ms` and `shares_ms`
+  are the predicted durations, by default 1000 each.
   """
   def run(conn, run_key, opts) do
     batches = Keyword.fetch!(opts, :batches)
@@ -50,13 +51,16 @@ defmodule Deadheat.Test.Seed do
     }
 
     plan =
-      for files <- batches,
-          do: JSON.encode!(%{files: files, predicted_ms: 1000, failed_first: false})
+      for {files, ms} <- Enum.zip(batches, opts[:batches_ms] || Stream.cycle([1000])),
+          do: JSON.encode!(%{files: files, predicted_ms: ms, failed_first: false})
 
     shares =
-      for {files, index} <- Enum.with_index(shares, 1),
-          share <- [index, JSON.encode!(%{files: files, predicted_ms: 1000})],
-          do: share
+      shares
+      |> Enum.zip(opts[:shares_ms] || Stream.cycle([1000]))
+      |> Enum.with_index(1)
+      |> Enum.flat_map(fn {{files, ms}, lane} ->
+        [lane, JSON.encode!(%{files: files, predicted_ms: ms})]
+      end)
 
     meta = Map.drop(meta, Keyword.get(opts, :without, []))
     meta = Enum.flat_map(meta, fn {field, value} -> [field, value] end)

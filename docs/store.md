@@ -67,7 +67,8 @@ A batch is `{"files":["test/a_test.exs"],"predicted_ms":5000,"failed_first":fals
 A share is `{"files":["test/b_test.exs"],"predicted_ms":1200}`.
 `files` is always an array, possibly empty for a share, never empty for a
 batch. `predicted_ms` is the sum of the files' weights (see "The planner"),
-so it includes 100 ms per file for loading. Nothing depends on its value.
+so it includes 100 ms per file for loading. The lanes work out from it when to
+stop claiming (see "Level lanes").
 
 ### Start
 
@@ -90,7 +91,8 @@ file, and when a listed file does not exist. Patterns follow Elixir's
 ### Claim
 
 `KEYS` = `R:plan`, `R:next`, `R:holders`. `ARGV` = lane, lifetime in
-seconds, the `batches` count from `R:meta`, claim. Answers `{"finished"}`,
+seconds, limit, claim. The limit is the `batches` count from `R:meta`, or less
+while the lane has yet to run its share (see "Level lanes"). Answers `{"finished"}`,
 `{"batch", index, json}` or `{"gone"}`.
 
 The claim is `claim:` and a random ID, new for each claim and the same when
@@ -113,6 +115,8 @@ end
 return {'batch', tostring(i), batch}
 ```
 
+`finished` means that no batch below the limit is left.
+
 `gone` means the store has lost part of the run (a restart without saved
 data, an eviction, an expiry): the lane fails and says so. Without this a
 lost counter would hand every batch out a second time, and a lost plan
@@ -121,6 +125,45 @@ would read as a finished run.
 Before its first claim a lane reads `R:meta`. A missing key means the run
 has expired or never started: the lane fails and says so. A `layout` other
 than `1` also fails the lane, with a message to update.
+
+### Level lanes
+
+Fixed shares cannot be pulled, and one long sync file makes a share much
+heavier than the others. The lane that has it takes less from the queue
+instead. Before its first claim each lane reads all of `R:shares` and the
+`predicted_ms` of all batches and works out a limit:
+
+- `behind` = the sum, over all lanes, of `max(0, own share - that lane's share)`;
+- `limit` = the first batch index from which the rest of the plan is predicted
+  to take at most `max_cases * behind`, or `batches` when there is none.
+
+It runs a share one file after another but `max_cases` files of batches at a
+time (ExUnit's setting), so a second of the share weighs as much as
+`max_cases` seconds of batches.
+
+Take shares of 231, 65, 65 and 65 seconds and a `max_cases` of 4. Three lanes
+have 166 seconds to fill, with 3 x 166 x 4 = 1992 seconds of files. Lane 1
+stops claiming when no more than that is left, and runs its share for 231
+seconds. The others take 166 seconds for the rest of the queue and 65 for their
+shares.
+
+A lane claims in this order:
+
+1. with its limit, until the answer is `finished`;
+2. after it has run its share, with the `batches` count as limit, until the
+   answer is `finished` again. Only then does the lane end.
+
+So no batch waits for a certain lane. When the others are slow, late or dead,
+the queue is still not empty when the heavy lane has run its share, and it
+takes the rest. A batch that a dead lane had already claimed stays lost, as
+leases are not built.
+
+The lane with the lightest share never stops early, and nor does any lane when
+all shares weigh the same, as on a first run where no kinds are known.
+
+What the rule does not see: lanes of different speed or `max_cases`, async
+groups that run at the same time (the share is then lighter than predicted),
+and sync files that are pulled because their kind is unknown.
 
 ### Done
 
@@ -229,6 +272,12 @@ Runs in `deadheat start`.
    `remaining`.
 
 `divisor` defaults to twice the number of lanes and `floor` to 5000 ms.
+
+When the shares differ, `divisor` is at least the sum over all lanes of
+`heaviest share - share`, divided by `floor`. A lane can stop only between two
+batches (see "Level lanes"), and this makes a batch at that point take about
+`floor` of its time, whatever its `max_cases`. The plan then has more batches:
+in the example above the divisor is 498 / 5 = 99 instead of 8.
 
 ## The static split
 

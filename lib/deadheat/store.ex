@@ -183,34 +183,39 @@ defmodule Deadheat.Store do
     end
   end
 
-  @doc "Reads the files a lane runs whatever it claims."
-  @spec fetch_share(conn(), run_key(), lane()) :: {:ok, [Path.t()]} | {:error, reason()}
-  def fetch_share(conn, run_key, lane) do
-    case command(conn, ["HGET", run(run_key, "shares"), to_string(lane)]) do
-      {:ok, nil} ->
-        {:error, :share_not_found}
-
-      {:ok, json} ->
-        with {:ok, share} <- parse_batch(json, "share of lane #{lane}"), do: {:ok, share.files}
-
-      {:error, reason} ->
-        {:error, reason}
+  @doc "Reads the fixed shares of all lanes, lane 1 first."
+  @spec fetch_shares(conn(), run_key(), pos_integer()) :: {:ok, [batch()]} | {:error, reason()}
+  def fetch_shares(conn, run_key, lanes) do
+    with {:ok, shares} <-
+           command(conn, ["HMGET", run(run_key, "shares") | Enum.to_list(1..lanes)]) do
+      if nil in shares,
+        do: {:error, :share_not_found},
+        else: parse_batches(shares, "fixed share")
     end
   end
 
+  @doc "Reads the predicted duration of each batch, in claim order."
+  @spec fetch_predictions(conn(), run_key()) :: {:ok, [non_neg_integer()]} | {:error, reason()}
+  def fetch_predictions(conn, run_key) do
+    with {:ok, plan} <- command(conn, ["LRANGE", run(run_key, "plan"), 0, -1]),
+         {:ok, batches} <- parse_batches(plan, "batch"),
+         do: {:ok, Enum.map(batches, & &1.predicted_ms)}
+  end
+
   @doc """
-  Claims the next batch of the run for `lane`. `batches` is the count from the
-  run's description.
+  Claims the next batch of the run for `lane`, unless its index is `limit` or
+  higher: the count of batches from the run's description, or less for a lane
+  that leaves the rest to others. The answer is then `:finished`.
 
   A claim that is sent again, as its answer was lost, gets the same batch.
   """
   @spec claim(conn(), run_key(), lane(), non_neg_integer()) ::
           {:ok, {:batch, non_neg_integer(), batch()}} | {:ok, :finished} | {:error, reason()}
-  def claim(conn, run_key, lane, batches) do
+  def claim(conn, run_key, lane, limit) do
     claim = "claim:" <> Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
     keys = [run(run_key, "plan"), run(run_key, "next"), run(run_key, "holders")]
 
-    case eval(conn, @claim, keys, [lane, @run_ttl, batches, claim]) do
+    case eval(conn, @claim, keys, [lane, @run_ttl, limit, claim]) do
       {:ok, ["finished"]} ->
         {:ok, :finished}
 
@@ -335,7 +340,7 @@ defmodule Deadheat.Store do
       "by an older deadheat start, or it is damaged. Update deadheat and run all jobs again"
   end
 
-  def format_error(:share_not_found), do: "the run has no share for this lane"
+  def format_error(:share_not_found), do: "the run lacks the fixed share of a lane"
 
   def format_error({:unsupported_layout, layout}) do
     "the run was written in store layout #{layout || "(none)"} but this version of the " <>
@@ -388,6 +393,13 @@ defmodule Deadheat.Store do
       _ ->
         {:error, {:malformed, what}}
     end
+  end
+
+  defp parse_batches(jsons, what) do
+    parsed = Enum.map(jsons, &parse_batch(&1, what))
+
+    with nil <- Enum.find(parsed, &match?({:error, _}, &1)),
+         do: {:ok, Enum.map(parsed, fn {:ok, batch} -> batch end)}
   end
 
   # The paths and values of each command, in one flat list per command.

@@ -291,6 +291,70 @@ defmodule Deadheat.LanesTest do
                %{"b0" => "failed", "b1" => "passed", "s1" => "passed"}
     end
 
+    # Without leveling lane 1 would end 6 s after the others.
+    test "lanes with one heavy sync file among their shares end together", context do
+      %{conn: conn, run_key: run_key} = context
+      project = napping_project(context.tmp_dir)
+      naps = for n <- 1..36, do: nap(project, "nap_#{n}", 1000, true)
+      heavy = nap(project, "heavy", 6000, false)
+      {output, status} = mix(["compile"], %{}, project)
+      assert status == 0, output
+
+      Seed.run(conn, run_key,
+        batches: Enum.map(naps, &[&1]),
+        shares: [[heavy], [], []],
+        shares_ms: [6000, 0, 0]
+      )
+
+      env = %{"DEADHEAT_BRANCH" => "main", "DEADHEAT_DEBUG" => "1"}
+      lanes = run_lanes(context, 3, env, ["--max-cases", "2", heavy | naps], project)
+      for {output, status} <- lanes, do: assert(status == 0, output)
+
+      [{first, _} | _] = lanes
+      # 2 other lanes x 6 s x 2 files at a time are 24 naps of 1 s.
+      assert first =~ "left the rest until its share has run"
+      held = conn |> holders(run_key) |> Map.values() |> Enum.frequencies()
+      assert held["1"] in 1..12
+
+      ends =
+        context
+        |> runs()
+        |> Enum.map(&(&1 |> String.split() |> Enum.map(fn n -> String.to_integer(n) end)))
+        |> Enum.group_by(&hd/1, &List.last/1)
+        |> Map.new(fn {lane, times} -> {lane, Enum.max(times)} end)
+
+      assert map_size(ends) == 3
+      {earliest, latest} = ends |> Map.values() |> Enum.min_max()
+      assert latest - earliest < 3000, inspect(ends)
+      assert conn |> hash(key(run_key, "done")) |> map_size() == 36 + 3
+    end
+
+    test "a lane runs what it left to others when they never claim it", context do
+      %{conn: conn, suite: suite, run_key: run_key} = context
+      batches = [[@plain_a], [@failing], [@two_modules]]
+
+      # Lane 1 leaves all batches to lane 2, which never starts.
+      Seed.run(conn, run_key, batches: batches, shares: [[@sync], []], shares_ms: [60_000, 0])
+
+      env = %{"DEADHEAT_BRANCH" => "main", "DEADHEAT_LANES" => "2", "SUITE_FAIL" => "1"}
+      args = [@sync | List.flatten(batches)]
+      assert [{output, 2}] = run_lanes(context, 1, env, args)
+      assert output =~ "deadheat: lane 1/2 (pull) ran 3 batches, 4 files"
+      # The callback of the test helper: once, for both suites.
+      assert [_, "6 tests, 1 failed\n" <> _] = String.split(output, "after_suite: ")
+
+      assert ["Suite.SyncTest" | rest] = runs(context)
+      assert length(rest) == 4
+
+      assert hash(conn, key(run_key, "done")) ==
+               %{"b0" => "passed", "b1" => "failed", "b2" => "passed", "s1" => "passed"}
+
+      assert set(conn, key(suite, "branch:main:failed")) == [@failing]
+
+      assert Enum.sort(Map.keys(hash(conn, key(suite, "durations")))) ==
+               Enum.sort([@plain_a, @sync, @two_modules])
+    end
+
     test "DEADHEAT_DEBUG prints each claim", context do
       %{conn: conn, run_key: run_key} = context
       Seed.run(conn, run_key, batches: [[@plain_a, @plain_b]], shares: [[]])
@@ -487,6 +551,36 @@ defmodule Deadheat.LanesTest do
       |> Map.merge(env)
 
     System.cmd("mix", args, cd: project, env: Map.to_list(env), stderr_to_stdout: true)
+  end
+
+  # A project like the fixture, but without test files.
+  defp napping_project(tmp_dir) do
+    project = Path.join(tmp_dir, "naps")
+    File.mkdir_p!(Path.join(project, "test"))
+    mix_exs = File.read!(Path.join(@project, "mix.exs"))
+    root = Path.expand("../..", __DIR__)
+    File.write!(Path.join(project, "mix.exs"), String.replace(mix_exs, "../../..", root))
+    File.write!(Path.join(project, "test/test_helper.exs"), "ExUnit.start()\n")
+    project
+  end
+
+  # Adds a test file that sleeps, then logs its lane and the time. Returns its path.
+  defp nap(project, name, ms, async?) do
+    path = "test/#{name}_test.exs"
+
+    File.write!(Path.join(project, path), """
+    defmodule #{Macro.camelize(name)}Test do
+      use ExUnit.Case, async: #{async?}
+
+      test "naps" do
+        Process.sleep(#{ms})
+        line = [System.fetch_env!("DEADHEAT_LANE"), " ", to_string(System.os_time(:millisecond))]
+        File.write!(System.fetch_env!("SUITE_LOG"), [line, "\\n"], [:append])
+      end
+    end
+    """)
+
+    path
   end
 
   defp build(project), do: Path.join(@build, Path.basename(project))

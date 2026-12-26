@@ -18,15 +18,22 @@ defmodule Deadheat.Store do
   @retry_for 10_000
   @retry_every 100
 
+  # So that a large batch does not end up in one huge command.
+  @files_per_command 500
+
   @claim """
-  local i = tonumber(redis.call('GET', KEYS[2]))
-  if not i then return {'gone'} end
+  local next = redis.call('GET', KEYS[2])
+  if not next then return {'gone'} end
+  local held = redis.call('HGET', KEYS[3], ARGV[4])
+  local i = tonumber(held or next)
   if i >= tonumber(ARGV[3]) then return {'finished'} end
   local batch = redis.call('LINDEX', KEYS[1], i)
   if not batch then return {'gone'} end
-  redis.call('INCR', KEYS[2])
-  redis.call('HSET', KEYS[3], tostring(i), ARGV[1])
-  redis.call('EXPIRE', KEYS[3], ARGV[2])
+  if not held then
+    redis.call('INCR', KEYS[2])
+    redis.call('HSET', KEYS[3], tostring(i), ARGV[1], ARGV[4], tostring(i))
+    redis.call('EXPIRE', KEYS[3], ARGV[2])
+  end
   return {'batch', tostring(i), batch}
   """
 
@@ -58,6 +65,8 @@ defmodule Deadheat.Store do
   @type conn :: pid()
   @type run_key :: String.t()
   @type lane :: pos_integer()
+
+  @type batch :: %{files: [Path.t()], predicted_ms: non_neg_integer()}
 
   @typedoc "What a lane finishes: a claimed batch or its fixed share."
   @type unit :: {:batch, index :: non_neg_integer()} | {:share, lane()}
@@ -145,22 +154,30 @@ defmodule Deadheat.Store do
   @spec fetch_share(conn(), run_key(), lane()) :: {:ok, [Path.t()]} | {:error, reason()}
   def fetch_share(conn, run_key, lane) do
     case command(conn, ["HGET", run(run_key, "shares"), to_string(lane)]) do
-      {:ok, nil} -> {:error, :share_not_found}
-      {:ok, json} -> parse_files(json, "share of lane #{lane}")
-      {:error, reason} -> {:error, reason}
+      {:ok, nil} ->
+        {:error, :share_not_found}
+
+      {:ok, json} ->
+        with {:ok, share} <- parse_batch(json, "share of lane #{lane}"), do: {:ok, share.files}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
   @doc """
   Claims the next batch of the run for `lane`. `batches` is the count from the
   run's description.
+
+  A claim that is sent again, as its answer was lost, gets the same batch.
   """
   @spec claim(conn(), run_key(), lane(), non_neg_integer()) ::
-          {:ok, {:batch, non_neg_integer(), [Path.t()]}} | {:ok, :finished} | {:error, reason()}
+          {:ok, {:batch, non_neg_integer(), batch()}} | {:ok, :finished} | {:error, reason()}
   def claim(conn, run_key, lane, batches) do
+    claim = "claim:" <> Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
     keys = [run(run_key, "plan"), run(run_key, "next"), run(run_key, "holders")]
 
-    case eval(conn, @claim, keys, [lane, @run_ttl, batches]) do
+    case eval(conn, @claim, keys, [lane, @run_ttl, batches, claim]) do
       {:ok, ["finished"]} ->
         {:ok, :finished}
 
@@ -168,8 +185,8 @@ defmodule Deadheat.Store do
         {:error, :run_lost}
 
       {:ok, ["batch", index, json]} ->
-        with {:ok, files} <- parse_files(json, "batch #{index}") do
-          {:ok, {:batch, String.to_integer(index), files}}
+        with {:ok, batch} <- parse_batch(json, "batch #{index}") do
+          {:ok, {:batch, String.to_integer(index), batch}}
         end
 
       {:error, reason} ->
@@ -207,8 +224,10 @@ defmodule Deadheat.Store do
         {:branch, branch} -> {history(suite, "branch:#{branch}:durations"), @branch_ttl}
       end
 
-    pairs = Enum.flat_map(durations, &Tuple.to_list/1)
-    with {:ok, _count} <- eval(conn, @record_durations, [key], [ttl | pairs]), do: :ok
+    commands =
+      for pairs <- pairs(durations), do: eval_command(@record_durations, [key], [ttl | pairs])
+
+    pipeline(conn, commands)
   end
 
   @doc "Records how ExUnit schedules each file."
@@ -217,8 +236,8 @@ defmodule Deadheat.Store do
   def record_kinds(_conn, _suite, []), do: :ok
 
   def record_kinds(conn, suite, kinds) do
-    pairs = Enum.flat_map(kinds, fn {path, kind} -> [path, to_string(kind)] end)
-    with {:ok, _} <- command(conn, ["HSET", history(suite, "kinds") | pairs]), do: :ok
+    key = history(suite, "kinds")
+    pipeline(conn, for(pairs <- pairs(kinds), do: ["HSET", key | pairs]))
   end
 
   @doc "Adds the files that failed to the branch's failed set and removes those that passed."
@@ -226,12 +245,12 @@ defmodule Deadheat.Store do
           :ok | {:error, reason()}
   def update_failed(conn, suite, branch, failed: failed, passed: passed) do
     key = history(suite, "branch:#{branch}:failed")
-    add = if failed == [], do: [], else: [["SADD", key | failed]]
-    remove = if passed == [], do: [], else: [["SREM", key | passed]]
+    add = for paths <- Enum.chunk_every(failed, @files_per_command), do: ["SADD", key | paths]
+    remove = for paths <- Enum.chunk_every(passed, @files_per_command), do: ["SREM", key | paths]
 
     case add ++ remove do
       [] -> :ok
-      commands -> pipeline(conn, commands ++ [["EXPIRE", key, to_string(@branch_ttl)]])
+      commands -> pipeline(conn, commands ++ [["EXPIRE", key, @branch_ttl]])
     end
   end
 
@@ -313,21 +332,30 @@ defmodule Deadheat.Store do
     end
   end
 
-  defp parse_files(json, what) do
+  defp parse_batch(json, what) do
     case JSON.decode(json) do
-      {:ok, %{"files" => files}} when is_list(files) -> {:ok, files}
-      _ -> {:error, {:malformed, what}}
+      {:ok, %{"files" => files, "predicted_ms" => ms}} when is_list(files) and is_integer(ms) ->
+        {:ok, %{files: files, predicted_ms: ms}}
+
+      _ ->
+        {:error, {:malformed, what}}
     end
+  end
+
+  # The paths and values of each command, in one flat list per command.
+  defp pairs(values) do
+    values
+    |> Enum.chunk_every(@files_per_command)
+    |> Enum.map(fn chunk -> Enum.flat_map(chunk, &Tuple.to_list/1) end)
   end
 
   # Commands
 
-  defp eval(conn, script, keys, args) do
-    command(conn, ["EVAL", script, length(keys)] ++ keys ++ args)
-  end
+  defp eval(conn, script, keys, args), do: command(conn, eval_command(script, keys, args))
+
+  defp eval_command(script, keys, args), do: ["EVAL", script, length(keys)] ++ keys ++ args
 
   defp command(conn, command) do
-    command = Enum.map(command, &to_string/1)
     request(conn, fn -> Redix.command(conn, command, timeout: @timeout) end)
   end
 
@@ -342,8 +370,7 @@ defmodule Deadheat.Store do
   # new one. `:closed` means that it was never sent. After `:disconnected` it may
   # have run and only the answer was lost. Sending it again is still right:
   #
-  #   * a claim takes the next batch. The lost one stays with this lane, never
-  #     runs, and `deadheat check` names it. No batch runs twice.
+  #   * a claim is given the same batch again.
   #   * a done that did apply is refused, so the batch is without history.
   #   * durations move twice towards the same measurement.
   #   * anything else has the same effect once or twice.

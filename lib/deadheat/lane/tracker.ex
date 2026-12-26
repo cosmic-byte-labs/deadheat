@@ -67,9 +67,16 @@ defmodule Deadheat.Lane.Tracker do
   def module_finished(tracker, module, at, failed?),
     do: GenServer.cast(tracker, {:finished, module, at, failed?})
 
-  @doc "Reports that a unit's files have been loaded."
-  @spec loaded(pid(), Store.unit(), [Progress.loaded_file()]) :: :ok
-  def loaded(tracker, unit, files), do: GenServer.cast(tracker, {:loaded, unit, files})
+  @doc """
+  Reports that a unit's files have been loaded.
+
+  With `reject?` the unit is marked failed even when all its tests pass.
+  """
+  @spec loaded(pid(), Store.unit(), [Progress.loaded_file()], boolean()) :: :ok
+  def loaded(tracker, unit, files, reject? \\ false) do
+    if reject?, do: GenServer.cast(tracker, {:rejected, unit})
+    GenServer.cast(tracker, {:loaded, unit, files})
+  end
 
   @doc """
   Blocks until the lane should claim another batch.
@@ -110,10 +117,22 @@ defmodule Deadheat.Lane.Tracker do
 
   @impl true
   def init({store, config}) do
-    {:ok, %{store: store, config: config, progress: %Progress{}, waiting: nil, error: nil}}
+    {:ok,
+     %{
+       store: store,
+       config: config,
+       progress: %Progress{},
+       rejected: [],
+       waiting: nil,
+       error: nil
+     }}
   end
 
   @impl true
+  def handle_cast({:rejected, unit}, state) do
+    {:noreply, %{state | rejected: [unit | state.rejected]}}
+  end
+
   def handle_cast(event, state) do
     progress =
       case event do
@@ -185,8 +204,9 @@ defmodule Deadheat.Lane.Tracker do
     end
   end
 
-  defp mark_done(%{store: store, config: config}, unit, outcomes) do
-    result = if Enum.all?(outcomes, & &1.passed?), do: :passed, else: :failed
+  defp mark_done(%{store: store, config: config} = state, unit, outcomes) do
+    passed? = Enum.all?(outcomes, & &1.passed?) and unit not in state.rejected
+    result = if passed?, do: :passed, else: :failed
 
     case Store.done(store, config.run_key, unit, config.lane, result) do
       {:ok, :applied} -> write_history(store, config, outcomes)

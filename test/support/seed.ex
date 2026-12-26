@@ -71,6 +71,11 @@ defmodule Deadheat.Test.Seed do
     conn |> Redix.command!(["HGETALL", key]) |> Enum.chunk_every(2) |> Map.new(&List.to_tuple/1)
   end
 
+  @doc "Which lane holds each batch, without the claims that `R:holders` also keeps."
+  def holders(conn, run_key) do
+    conn |> hash(key(run_key, "holders")) |> Map.reject(&match?({"claim:" <> _, _}, &1))
+  end
+
   def set(conn, key), do: conn |> Redix.command!(["SMEMBERS", key]) |> Enum.sort()
 
   # Suite names hold no glob characters, and both key families start with one.

@@ -1,7 +1,7 @@
 defmodule Deadheat.Lane.TrackerTest do
   use ExUnit.Case, async: true
 
-  import Deadheat.Test.Seed, only: [setup_suite: 1, hash: 2, key: 2]
+  import Deadheat.Test.Seed, only: [setup_suite: 1, hash: 2, set: 2, key: 2]
 
   alias Deadheat.Config
   alias Deadheat.Lane.Tracker
@@ -72,6 +72,18 @@ defmodule Deadheat.Lane.TrackerTest do
 
     assert Tracker.finish(tracker) == :ok
     assert hash(conn, done) == %{"b0" => "passed", "s1" => "passed"}
+  end
+
+  test "a rejected batch is failed, but its files are not", context do
+    %{tracker: tracker, conn: conn, run_key: run_key, suite: suite} = context
+    Tracker.registered(tracker, A, 1, true)
+    Tracker.loaded(tracker, {:batch, 0}, [{"a", %{A => :async}}], true)
+    finish_module(tracker, A)
+
+    assert Tracker.finish(tracker) == :ok
+    assert hash(conn, key(run_key, "done")) == %{"b0" => "failed"}
+    assert hash(conn, key(suite, "durations")) == %{"a" => "0"}
+    assert set(conn, key(suite, "branch:main:failed")) == []
   end
 
   test "writes no history when done is refused", context do

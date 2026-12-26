@@ -1,9 +1,10 @@
 defmodule Deadheat.StoreTest do
   use ExUnit.Case, async: true
 
-  import Deadheat.Test.Seed, only: [setup_suite: 1, hash: 2, set: 2, key: 2]
+  import Deadheat.Test.Seed, only: [setup_suite: 1, hash: 2, holders: 2, set: 2, key: 2]
 
   alias Deadheat.Store
+  alias Deadheat.Test.FakeStore
   alias Deadheat.Test.Seed
 
   @moduletag :redis
@@ -14,6 +15,8 @@ defmodule Deadheat.StoreTest do
     batches: [["test/a_test.exs"], ["test/b_test.exs", "test/c_test.exs"]],
     shares: [["test/s_test.exs"], []]
   ]
+  @batch_0 {:batch, 0, %{files: ["test/a_test.exs"], predicted_ms: 1000}}
+  @batch_1 {:batch, 1, %{files: ["test/b_test.exs", "test/c_test.exs"], predicted_ms: 1000}}
 
   describe "connect/1" do
     test "answers a usable connection" do
@@ -64,15 +67,12 @@ defmodule Deadheat.StoreTest do
 
   test "hands out each batch once, in order", %{conn: conn, run_key: run_key} do
     Seed.run(conn, run_key, @two_batches)
-    assert Store.claim(conn, run_key, 2, 2) == {:ok, {:batch, 0, ["test/a_test.exs"]}}
-
-    assert Store.claim(conn, run_key, 1, 2) ==
-             {:ok, {:batch, 1, ["test/b_test.exs", "test/c_test.exs"]}}
-
+    assert Store.claim(conn, run_key, 2, 2) == {:ok, @batch_0}
+    assert Store.claim(conn, run_key, 1, 2) == {:ok, @batch_1}
     assert Store.claim(conn, run_key, 1, 2) == {:ok, :finished}
     assert Store.claim(conn, run_key, 2, 2) == {:ok, :finished}
 
-    assert hash(conn, key(run_key, "holders")) == %{"0" => "2", "1" => "1"}
+    assert holders(conn, run_key) == %{"0" => "2", "1" => "1"}
     assert_ttl(conn, key(run_key, "holders"), 604_800)
   end
 
@@ -88,7 +88,7 @@ defmodule Deadheat.StoreTest do
     Redix.command!(conn, ["DEL", key(run_key, "next")])
     assert Store.claim(conn, run_key, 1, 2) == {:error, :run_lost}
 
-    assert hash(conn, key(run_key, "holders")) == %{"0" => "1"}
+    assert holders(conn, run_key) == %{"0" => "1"}
     assert Store.format_error(:run_lost) =~ "lost part of the run"
   end
 
@@ -152,17 +152,91 @@ defmodule Deadheat.StoreTest do
     Seed.run(conn, run_key, @two_batches)
     {:ok, store} = Store.connect(Seed.url())
 
-    for expected <- [
-          {:batch, 0, ["test/a_test.exs"]},
-          {:batch, 1, ["test/b_test.exs", "test/c_test.exs"]},
-          :finished
-        ] do
+    for expected <- [@batch_0, @batch_1, :finished] do
       id = Redix.command!(store, ["CLIENT", "ID"])
       assert Redix.command!(conn, ["CLIENT", "KILL", "ID", id]) == 1
       # Lets Redix notice, so that the claim is refused and not lost.
       Process.sleep(20)
       assert Store.claim(store, run_key, 1, 2) == {:ok, expected}
     end
+  end
+
+  test "a claim whose answer was lost gets the same batch again", context do
+    %{conn: conn, run_key: run_key} = context
+    Seed.run(conn, run_key, @two_batches)
+
+    # Passes requests on to the store, which runs them also when the answer is lost.
+    url = URI.parse(Seed.url())
+    {:ok, redis} = :gen_tcp.connect(to_charlist(url.host), url.port, [:binary, active: false])
+
+    pass = fn request ->
+      :ok = :gen_tcp.send(redis, request)
+      {:ok, answer} = :gen_tcp.recv(redis, 0)
+      answer
+    end
+
+    lose = fn request ->
+      pass.(request)
+      :close
+    end
+
+    # Selects the database and says PING, and later only selects the database.
+    port =
+      FakeStore.start([
+        [pass, pass, lose],
+        [pass, lose],
+        [pass, pass, pass, lose],
+        [pass, pass, pass]
+      ])
+
+    {:ok, store} = Store.connect(URI.to_string(%{url | host: "127.0.0.1", port: port}))
+    assert Store.claim(store, run_key, 1, 2) == {:ok, @batch_0}
+    # The last batch, so its claim is sent again when none is left.
+    assert Store.claim(store, run_key, 1, 2) == {:ok, @batch_1}
+    assert Store.claim(store, run_key, 1, 2) == {:ok, :finished}
+
+    assert holders(conn, run_key) == %{"0" => "1", "1" => "1"}
+    assert Redix.command!(conn, ["GET", key(run_key, "next")]) == "2"
+  end
+
+  test "a lane that is run again is not given the batches it held", context do
+    %{conn: conn, run_key: run_key} = context
+    Seed.run(conn, run_key, @two_batches)
+    assert Store.claim(conn, run_key, 1, 2) == {:ok, @batch_0}
+
+    {:ok, again} = Store.connect(Seed.url())
+    assert Store.claim(again, run_key, 1, 2) == {:ok, @batch_1}
+    assert Store.claim(again, run_key, 1, 2) == {:ok, :finished}
+  end
+
+  # Called in the process that sends the commands, also for other tests.
+  def report_sent(_event, _numbers, %{commands: commands}, owner) do
+    if self() == owner, do: send(owner, {:sent, commands})
+  end
+
+  test "history is written 500 files at a time", %{conn: conn, suite: suite} do
+    id = {__MODULE__, suite}
+    :telemetry.attach(id, [:redix, :pipeline, :start], &__MODULE__.report_sent/4, self())
+    paths = for number <- 1..1001, do: "test/#{number}_test.exs"
+
+    :ok = Store.record_durations(conn, suite, :trusted, for(path <- paths, do: {path, 7}))
+    assert_received {:sent, evals}
+    # The command, the script, the number of keys, the key and the lifetime.
+    assert Enum.map(evals, &(length(&1) - 5)) == [1000, 1000, 2]
+
+    :ok = Store.record_kinds(conn, suite, for(path <- paths, do: {path, :async}))
+    assert_received {:sent, sets}
+    assert Enum.map(sets, &(length(&1) - 2)) == [1000, 1000, 2]
+
+    :ok = Store.update_failed(conn, suite, "topic", failed: paths, passed: [])
+    :ok = Store.update_failed(conn, suite, "topic", failed: [], passed: tl(paths))
+    assert_received {:sent, [["SADD" | _], ["SADD" | _], ["SADD", _, _], ["EXPIRE" | _]]}
+    assert_received {:sent, [["SREM" | _], ["SREM" | _], ["EXPIRE" | _]]}
+    :telemetry.detach(id)
+
+    assert hash(conn, key(suite, "durations")) == Map.new(paths, &{&1, "7"})
+    assert map_size(hash(conn, key(suite, "kinds"))) == 1001
+    assert set(conn, key(suite, "branch:topic:failed")) == ["test/1_test.exs"]
   end
 
   test "a connection that is gone for good is an error, not an exit", %{run_key: run_key} do

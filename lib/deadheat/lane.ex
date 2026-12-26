@@ -48,7 +48,8 @@ defmodule Deadheat.Lane do
   @type result :: %{
           stats: ExUnit.suite_result(),
           batches: non_neg_integer(),
-          files: non_neg_integer()
+          files: non_neg_integer(),
+          warnings?: boolean()
         }
 
   @doc """
@@ -58,11 +59,19 @@ defmodule Deadheat.Lane do
   runs, but the lane fails when the run was planned for other files.
 
   ExUnit must be started and configured with `autorun: false`, and the test
-  helpers required. `compiler_options` apply to the test files, on top of what
-  `mix test` uses.
+  helpers required. The result tells whether test files gave compile warnings.
+
+  Options:
+
+    * `:compiler_options` - apply to the test files, on top of what `mix test` uses
+    * `:warnings_as_errors` - marks a batch or share failed when one of its files
+      gives a warning. As with a failing test, running the lane again would not
+      load the batch, so nothing else would keep the run red.
   """
   @spec run_pull(Config.t(), [Path.t()], keyword()) :: {:ok, result()} | {:error, String.t()}
-  def run_pull(%Config{mode: :pull} = config, files, compiler_options \\ []) do
+  def run_pull(%Config{mode: :pull} = config, files, opts \\ []) do
+    log = claim_log(config)
+
     result =
       with {:ok, store} <- Store.connect(config.redis_url),
            {:ok, meta} <- Store.fetch_meta(store, config.run_key),
@@ -74,8 +83,13 @@ defmodule Deadheat.Lane do
         ExUnit.configure(formatters: formatters ++ [Formatter], deadheat_tracker: tracker)
         Tracker.watch_registrations(tracker)
 
+        next = fn -> next_batch(store, tracker, config, meta, log) end
+
+        strict? = Keyword.get(opts, :warnings_as_errors, false)
+        load = &load_unit(tracker, strict?, &1, &2, &3)
+
         with {:ok, stats, counts} <-
-               run_suite(compiler_options, &load_pulled(&1, share, store, tracker, config, meta)),
+               run_suite(opts, &load_pulled(&1, {:share, config.lane}, share, next, load)),
              :ok <- Tracker.finish(tracker) do
           {:ok, Map.put(counts, :stats, stats)}
         end
@@ -84,16 +98,16 @@ defmodule Deadheat.Lane do
     format_error(result)
   end
 
-  @doc "Runs `paths` as a lane in static mode. See `run_pull/3` for the rest."
+  @doc "Runs `paths` as a lane in static mode. Takes `:compiler_options` as `run_pull/3` does."
   @spec run_static([Path.t()], keyword()) :: {:ok, result()} | {:error, String.t()}
-  def run_static(paths, compiler_options \\ []) do
+  def run_static(paths, opts \\ []) do
     load = fn root ->
-      with {:ok, _files} <- Loader.load(paths, root),
-           do: {:ok, %{batches: 0, files: length(paths)}}
+      with {:ok, _files, warned?} <- Loader.load(paths, root),
+           do: {:ok, %{batches: 0, files: length(paths), warnings?: warned?}}
     end
 
     result =
-      with {:ok, stats, counts} <- run_suite(compiler_options, load) do
+      with {:ok, stats, counts} <- run_suite(opts, load) do
         {:ok, Map.put(counts, :stats, stats)}
       end
 
@@ -101,11 +115,12 @@ defmodule Deadheat.Lane do
   end
 
   # Runs the suite while `load` adds files to it.
-  defp run_suite(compiler_options, load) do
+  defp run_suite(opts, load) do
     # Tests may change the working directory while files are still being loaded.
     root = File.cwd!()
     ExUnit.configure(max_failures: :infinity)
-    previous = Code.compiler_options(Keyword.merge(@compiler_options, compiler_options))
+    compiler_options = Keyword.merge(@compiler_options, opts[:compiler_options] || [])
+    previous = Code.compiler_options(compiler_options)
     runner = ExUnit.async_run()
 
     try do
@@ -122,26 +137,70 @@ defmodule Deadheat.Lane do
     end
   end
 
-  defp load_pulled(root, share, store, tracker, config, meta) do
-    with {:ok, files} <- Loader.load(share, root) do
-      Tracker.loaded(tracker, {:share, config.lane}, files)
-      claim = fn -> Store.claim(store, config.run_key, config.lane, meta.batches) end
-      pull(root, claim, tracker, %{batches: 0, files: length(share)})
-    end
+  defp load_pulled(root, share, paths, next, load) do
+    with {:ok, warned?} <- load.(share, paths, root),
+         do: pull(root, next, load, %{batches: 0, files: length(paths), warnings?: warned?})
   end
 
-  defp pull(root, claim, tracker, counts) do
-    with :ok <- Tracker.await_demand(tracker),
-         {:ok, {:batch, index, paths}} <- claim.(),
-         {:ok, files} <- Loader.load(paths, root) do
-      Tracker.loaded(tracker, {:batch, index}, files)
-      counts = %{batches: counts.batches + 1, files: counts.files + length(paths)}
-      pull(root, claim, tracker, counts)
+  defp pull(root, next, load, counts) do
+    with {:ok, {:batch, index, batch}} <- next.(),
+         {:ok, warned?} <- load.({:batch, index}, batch.files, root) do
+      pull(root, next, load, %{
+        batches: counts.batches + 1,
+        files: counts.files + length(batch.files),
+        warnings?: counts.warnings? or warned?
+      })
     else
       {:ok, :finished} -> {:ok, counts}
       error -> error
     end
   end
+
+  defp load_unit(tracker, strict?, unit, paths, root) do
+    with {:ok, files, warned?} <- Loader.load(paths, root) do
+      Tracker.loaded(tracker, unit, files, strict? and warned?)
+      {:ok, warned?}
+    end
+  end
+
+  defp next_batch(store, tracker, config, meta, log) do
+    asked = now()
+
+    with :ok <- Tracker.await_demand(tracker) do
+      waited = now() - asked
+      active = :erlang.statistics(:total_active_tasks)
+      answer = Store.claim(store, config.run_key, config.lane, meta.batches)
+      log.(answer, waited, active)
+      answer
+    end
+  end
+
+  # Shows whether a lane hoards batches or stalls while it waits for an idle core.
+  defp claim_log(%{debug?: false}), do: fn _answer, _waited, _active -> :ok end
+
+  defp claim_log(%{lane: lane}) do
+    started = now()
+    # Under its name a test that captures standard error would get the lines.
+    stderr = Process.whereis(:standard_error)
+
+    fn answer, waited, active ->
+      seconds = Float.round((now() - started) / 1000, 1)
+
+      IO.puts(
+        stderr,
+        "deadheat: lane #{lane} at #{seconds} s: #{describe_claim(answer)}, waited #{waited} ms, " <>
+          "#{active} active tasks on #{System.schedulers_online()} schedulers"
+      )
+    end
+  end
+
+  defp describe_claim({:ok, {:batch, index, %{files: files, predicted_ms: ms}}}),
+    do: "claimed batch #{index}, files: #{length(files)}, predicted #{ms} ms"
+
+  defp describe_claim({:ok, :finished}), do: "no batch left"
+  defp describe_claim({:error, _reason}), do: "the claim failed"
+
+  defp now, do: System.monotonic_time(:millisecond)
 
   # A lane that disagrees with the start step would leave tests out or write
   # history where the planner never looks.

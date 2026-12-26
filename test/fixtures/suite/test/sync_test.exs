@@ -11,7 +11,7 @@ defmodule Suite.SyncTest do
       run = "deadheat:{#{System.fetch_env!("DEADHEAT_RUN_KEY")}}"
       holders = Redix.command!(conn, ["HGETALL", run <> ":holders"]) |> Enum.chunk_every(2)
       lane = System.fetch_env!("DEADHEAT_LANE")
-      mine = for [index, ^lane] <- holders, do: "b" <> index
+      mine = for [index, ^lane] <- holders, not String.starts_with?(index, "claim:"), do: "b" <> index
 
       assert eventually(fn -> mine -- Redix.command!(conn, ["HKEYS", run <> ":done"]) == [] end)
     end

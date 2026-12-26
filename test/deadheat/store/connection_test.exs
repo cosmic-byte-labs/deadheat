@@ -100,15 +100,6 @@ defmodule Deadheat.Store.ConnectionTest do
     assert log =~ "Redix.Connection"
   end
 
-  test "a claim whose answer was lost is sent again and takes the next batch" do
-    batch = ~s({"files":["b"]})
-    reply = "*3\r\n$5\r\nbatch\r\n$1\r\n1\r\n$#{byte_size(batch)}\r\n#{batch}\r\n"
-    port = FakeStore.start([[@pong, :close], [reply]])
-
-    {:ok, store} = Store.connect("redis://127.0.0.1:#{port}")
-    assert Store.claim(store, "s:1:1", 1, 2) == {:ok, {:batch, 1, ["b"]}}
-  end
-
   # Redix's own line, "Disconnected from Redis due to error", may be there.
   defp assert_clean(log), do: refute(log =~ ~r/secret|someone|State:|Redix\./)
 end

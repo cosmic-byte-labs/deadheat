@@ -15,12 +15,15 @@ defmodule Deadheat.Lane.Loader do
   @doc """
   Requires `paths`, which are relative to `root`.
 
+  Answers what each file defined and whether the compiler warned about any.
   Returns `:error` when a file does not compile; the compiler has printed why.
   Loads nothing when a file is missing.
   """
   @spec load([Path.t()], Path.t()) ::
-          {:ok, [Progress.loaded_file()]} | {:error, {:missing_files, [Path.t()]}} | :error
-  def load([], _root), do: {:ok, []}
+          {:ok, [Progress.loaded_file()], warned? :: boolean()}
+          | {:error, {:missing_files, [Path.t()]}}
+          | :error
+  def load([], _root), do: {:ok, [], false}
 
   def load(paths, root) do
     case Enum.reject(paths, &(&1 |> Path.expand(root) |> File.regular?())) do
@@ -46,11 +49,13 @@ defmodule Deadheat.Lane.Loader do
     defined = collect(ref, %{})
 
     case result do
-      {:ok, _modules, _info} ->
-        {:ok,
-         Enum.zip_with(paths, absolute, fn path, file ->
-           {path, test_modules(Map.get(defined, file, []))}
-         end)}
+      {:ok, _modules, info} ->
+        files =
+          Enum.zip_with(paths, absolute, fn path, file ->
+            {path, test_modules(Map.get(defined, file, []))}
+          end)
+
+        {:ok, files, info.compile_warnings != [] or info.runtime_warnings != []}
 
       {:error, _errors, _info} ->
         :error

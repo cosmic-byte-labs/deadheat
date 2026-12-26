@@ -48,6 +48,13 @@ defmodule Deadheat.ConfigTest do
     end
   end
 
+  test "debugging is on when its variable is not empty" do
+    for {value, debug?} <- [{"1", true}, {"", false}, {" ", false}] do
+      env = Map.put(@pull, "DEADHEAT_DEBUG", value)
+      assert {:ok, %{debug?: ^debug?}} = Config.from_env(env)
+    end
+  end
+
   test "does not show the store's URL when printed" do
     {:ok, config} = Config.from_env(%{@pull | "DEADHEAT_REDIS_URL" => "redis://me:secret@h"})
     refute inspect(config) =~ "secret"

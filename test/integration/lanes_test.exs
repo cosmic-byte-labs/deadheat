@@ -6,7 +6,7 @@ defmodule Deadheat.LanesTest do
 
   use ExUnit.Case, async: false
 
-  import Deadheat.Test.Seed, only: [setup_suite: 1, hash: 2, set: 2, key: 2]
+  import Deadheat.Test.Seed, only: [setup_suite: 1, hash: 2, holders: 2, set: 2, key: 2]
 
   alias Deadheat.Test.Seed
 
@@ -21,6 +21,9 @@ defmodule Deadheat.LanesTest do
   @two_paths Path.expand("../fixtures/two_paths", __DIR__)
   @unit "test/unit_test.exs"
   @flow "integration/flow_test.exs"
+
+  @umbrella Path.expand("../fixtures/umbrella", __DIR__)
+  @one Path.join(@umbrella, "apps/one")
 
   @plain_a "test/plain_a_test.exs"
   @plain_b "test/plain_b_test.exs"
@@ -46,6 +49,8 @@ defmodule Deadheat.LanesTest do
   # its lane the same files.
   @unregistered_a "test/unregistered_a.exs"
   @unregistered_b "test/unregistered_b.exs"
+  @tagged "test/tagged.exs"
+  @warning "test/warning.exs"
   @same_name_twice "test/same_name_twice.exs"
   @same_name_a "test/same_name_a.exs"
   @same_name_b "test/same_name_b.exs"
@@ -59,7 +64,7 @@ defmodule Deadheat.LanesTest do
 
   setup_all do
     # Once, so that the lanes do not all compile the project at the same time.
-    for project <- [@project, @two_paths] do
+    for project <- [@project, @two_paths, @one] do
       {output, status} = mix(["compile"], %{}, project)
       assert status == 0, output
     end
@@ -102,7 +107,7 @@ defmodule Deadheat.LanesTest do
       assert_every_file_ran_once(context)
 
       # A lane fails exactly when it held a batch with a failing test.
-      holders = hash(conn, key(run_key, "holders"))
+      holders = holders(conn, run_key)
       failing = [holders["0"], holders["2"]]
 
       for {{output, status}, lane} <- Enum.with_index(lanes, 1) do
@@ -172,7 +177,7 @@ defmodule Deadheat.LanesTest do
       assert [{output, 1}] = run_lanes(context, 1, env, ["test/broken.exs"])
       assert output =~ "undefined variable"
       assert output =~ "deadheat: lane 1 failed: a test file could not be loaded"
-      assert hash(conn, key(run_key, "holders")) == %{"0" => "1"}
+      assert holders(conn, run_key) == %{"0" => "1"}
       assert hash(conn, key(run_key, "done")) == %{}
     end
 
@@ -239,6 +244,49 @@ defmodule Deadheat.LanesTest do
       end
     end
 
+    test "a batch whose tests are all excluded is done", context do
+      %{conn: conn, suite: suite, run_key: run_key} = context
+      Seed.run(conn, run_key, batches: [[@tagged], [@plain_b]], shares: [[@sync]])
+
+      args = ["--exclude", "slow", @tagged, @plain_b, @sync]
+      assert [{output, 0}] = run_lanes(context, 1, %{"DEADHEAT_BRANCH" => "main"}, args)
+      assert output =~ "ran 2 batches, 3 files"
+      refute output =~ "claimed batch"
+      assert Enum.sort(runs(context)) == ["Suite.PlainBTest", "Suite.SyncTest"]
+
+      assert hash(conn, key(run_key, "done")) ==
+               %{"b0" => "passed", "b1" => "passed", "s1" => "passed"}
+
+      assert Map.has_key?(hash(conn, key(suite, "durations")), @tagged)
+    end
+
+    test "--warnings-as-errors marks the batch with the warning failed", context do
+      %{conn: conn, run_key: run_key} = context
+      env = %{"DEADHEAT_BRANCH" => "main"}
+      files = [@warning, @plain_b]
+
+      Seed.run(conn, run_key, batches: [[@warning], [@plain_b]], shares: [[]])
+      assert [{output, 1}] = run_lanes(context, 1, env, ["--warnings-as-errors" | files])
+      assert output =~ ~s(variable "unused" is unused)
+      assert output =~ "deadheat: test files gave warnings (--warnings-as-errors)"
+      assert Enum.sort(runs(context)) == ["Suite.PlainBTest", "Suite.WarningTest"]
+
+      assert hash(conn, key(run_key, "done")) ==
+               %{"b0" => "failed", "b1" => "passed", "s1" => "passed"}
+    end
+
+    test "DEADHEAT_DEBUG prints each claim", context do
+      %{conn: conn, run_key: run_key} = context
+      Seed.run(conn, run_key, batches: [[@plain_a, @plain_b]], shares: [[]])
+      env = %{"DEADHEAT_BRANCH" => "main", "DEADHEAT_DEBUG" => "1"}
+      assert [{output, 0}] = run_lanes(context, 1, env, [@plain_a, @plain_b])
+
+      ending = ~S"waited \d+ ms, \d+ active tasks on \d+ schedulers\n"
+      start = ~S"deadheat: lane 1 at \d+\.\d s: "
+      assert output =~ ~r/#{start}claimed batch 0, files: 2, predicted 1000 ms, #{ending}/
+      assert output =~ ~r/#{start}no batch left, #{ending}/
+    end
+
     test "a lane that finds other files than were planned claims nothing", context do
       %{conn: conn, run_key: run_key} = context
       # As when start ran on a checkout without the other test files.
@@ -247,7 +295,7 @@ defmodule Deadheat.LanesTest do
       assert [{output, 1}] = run_lanes(context, 1, %{"DEADHEAT_BRANCH" => "main"})
       assert output =~ "deadheat: lane 1 failed: deadheat start planned other test files"
       assert output =~ "(2 planned, 9 found)"
-      assert hash(conn, key(run_key, "holders")) == %{}
+      assert holders(conn, run_key) == %{}
       assert hash(conn, key(run_key, "done")) == %{}
       refute File.exists?(log(context))
     end
@@ -260,13 +308,13 @@ defmodule Deadheat.LanesTest do
       Seed.run(conn, run_key, batches: [[@unit]], shares: [[]])
       assert [{output, 1}] = run_lanes(context, 1, env, [], @two_paths)
       assert_names_left_out(output)
-      assert hash(conn, key(run_key, "holders")) == %{}
+      assert holders(conn, run_key) == %{}
 
       # The patterns were given to the lane only.
       patterns = ["{test,integration}/**/*_test.exs"]
       assert [{output, 1}] = run_lanes(context, 1, env, patterns, @two_paths)
       assert output =~ "(1 planned, 2 found)"
-      assert hash(conn, key(run_key, "holders")) == %{}
+      assert holders(conn, run_key) == %{}
       refute File.exists?(log(context))
 
       # They were given to both.
@@ -288,6 +336,59 @@ defmodule Deadheat.LanesTest do
     assert [{output, 0}] = run_lanes(context, 1, env, patterns, @two_paths)
     assert output =~ "ran 0 batches, 2 files"
     assert Enum.sort(runs(context)) == ["TwoPaths.FlowTest", "TwoPaths.UnitTest"]
+  end
+
+  test "an umbrella project runs one application at a time", context do
+    env = %{"DEADHEAT_MODE" => "static"}
+
+    for args <- [[], ["apps/one/test/one_test.exs"]] do
+      assert [{output, 1}] = run_lanes(context, 1, env, args, @umbrella)
+      assert output =~ "deadheat: this is the root of an umbrella project."
+      assert output =~ ~s("mix deadheat.test" in the directory of each application)
+    end
+
+    refute File.exists?(log(context))
+
+    assert [{output, 0}] = run_lanes(context, 1, env, [], @one)
+    assert output =~ "ran 0 batches, 1 file\n"
+    assert runs(context) == ["One.OneTest"]
+  end
+
+  test "the test helper's excludes stay unless a test is included", context do
+    env = %{"DEADHEAT_MODE" => "static"}
+    assert [{_output, 0}] = run_lanes(context, 1, env, ["--exclude", "other"], @one)
+    assert runs(context) == ["One.OneTest"]
+
+    assert [{_output, 0}] = run_lanes(context, 1, env, ["--only", "slow"], @one)
+    assert Enum.sort(runs(context)) == [":one_slow", "One.OneTest"]
+  end
+
+  test "static mode chooses tests as mix test does", context do
+    env = %{"DEADHEAT_MODE" => "static"}
+    files = [@tagged, @plain_b]
+
+    for {args, expected} <- [
+          {["--only", "ci"], [":tagged_ci", ":tagged_setup_all"]},
+          {["--exclude", "slow", "--include", "ci"],
+           [":tagged_ci", ":tagged_setup_all", "Suite.PlainBTest"]}
+        ] do
+      assert [{_output, 0}] = run_lanes(context, 1, env, args ++ files)
+      assert Enum.sort(runs(context)) == expected
+      File.rm!(log(context))
+    end
+
+    assert [{output, 0}] = run_lanes(context, 1, env, ["--only", "nothing" | files])
+    assert output =~ "excluded"
+    refute File.exists?(log(context))
+  end
+
+  test "static mode takes --warnings-as-errors", context do
+    env = %{"DEADHEAT_MODE" => "static", "SUITE_FAIL" => "1"}
+    strict = "--warnings-as-errors"
+    assert [{_output, 0}] = run_lanes(context, 1, env, [@warning])
+    assert [{_output, 0}] = run_lanes(context, 1, env, [strict, @plain_b])
+    assert [{_output, 1}] = run_lanes(context, 1, env, [strict, @warning])
+    assert [{_output, 3}] = run_lanes(context, 1, env, [strict, @warning, @failing])
   end
 
   test "static mode splits every file over the lanes without a store", context do
@@ -326,8 +427,13 @@ defmodule Deadheat.LanesTest do
     assert [{output, 1}] = run_lanes(context, 1, env, ["spec/*_test.exs"])
     assert output =~ ~s(no file matches the pattern "spec/*_test.exs" in #{@project})
 
-    assert [{output, 1}] = run_lanes(context, 1, env, ["--stale"])
-    assert output =~ "--stale : Unknown option"
+    for flag <- ["--stale", "--partitions=2", "--no-compile"] do
+      assert [{output, 1}] = run_lanes(context, 1, env, [flag])
+      assert output =~ "deadheat: the option #{hd(String.split(flag, "="))} is not supported"
+    end
+
+    assert [{output, 1}] = run_lanes(context, 1, env, ["--seed", "x"])
+    assert output =~ "--seed : Expected type integer"
   end
 
   # Runs the lanes at the same time and returns their output and exit status.

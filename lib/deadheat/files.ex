@@ -59,24 +59,7 @@ defmodule Deadheat.Files do
   # What `mix test` runs without arguments, see `do_run/3` in `Mix.Tasks.Test`,
   # which has no function for it. `:test_ignore_filters` play no part: they only
   # silence the warning about files that `:test_load_filters` do not match.
-  # At the root of an umbrella project `mix test` runs the applications' tests only.
   defp mix_test_files(project, root) do
-    case Mix.Project.apps_paths(project) do
-      nil -> project_test_files(project, root)
-      apps -> Enum.flat_map(apps, fn {app, path} -> app_test_files(app, path) end)
-    end
-  end
-
-  defp app_test_files(app, path) do
-    files =
-      Mix.Project.in_project(app, path, fn _module ->
-        project_test_files(Mix.Project.config(), File.cwd!())
-      end)
-
-    Enum.map(files, &Path.join(path, &1))
-  end
-
-  defp project_test_files(project, root) do
     pattern = project[:test_pattern] || "*.{ex,exs}"
     filters = project[:test_load_filters] || [&String.ends_with?(&1, "_test.exs")]
 

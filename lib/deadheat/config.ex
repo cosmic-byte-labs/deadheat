@@ -10,6 +10,7 @@ defmodule Deadheat.Config do
   | `DEADHEAT_BRANCH`, then `GITHUB_HEAD_REF`, then `GITHUB_REF_NAME` | in pull mode |
   | `DEADHEAT_SUITE` | no, default `default` |
   | `DEADHEAT_TRUSTED_BRANCH` | no, default `main` |
+  | `DEADHEAT_DEBUG` | no. When set, a lane in pull mode prints each claim |
 
   Surrounding white space is dropped, as secrets often end in a newline. An
   empty variable then counts as unset: GitHub sets `GITHUB_HEAD_REF` to an empty
@@ -23,7 +24,17 @@ defmodule Deadheat.Config do
   # The URL may hold a password, and crash reports print this struct.
   @derive {Inspect, except: [:redis_url]}
   @enforce_keys [:mode, :lane, :lanes]
-  defstruct [:mode, :lane, :lanes, :run_key, :redis_url, :suite, :branch, trusted?: false]
+  defstruct [
+    :mode,
+    :lane,
+    :lanes,
+    :run_key,
+    :redis_url,
+    :suite,
+    :branch,
+    trusted?: false,
+    debug?: false
+  ]
 
   @typedoc "In static mode only `mode`, `lane` and `lanes` are set."
   @type t :: %__MODULE__{
@@ -34,7 +45,8 @@ defmodule Deadheat.Config do
           redis_url: String.t() | nil,
           suite: String.t() | nil,
           branch: String.t() | nil,
-          trusted?: boolean()
+          trusted?: boolean(),
+          debug?: boolean()
         }
 
   @name "[A-Za-z0-9_.-]+"
@@ -68,7 +80,8 @@ defmodule Deadheat.Config do
            redis_url: redis_url,
            suite: suite,
            branch: branch,
-           trusted?: branch == trusted_branch and get(env, "GITHUB_HEAD_REF") == nil
+           trusted?: branch == trusted_branch and get(env, "GITHUB_HEAD_REF") == nil,
+           debug?: get(env, "DEADHEAT_DEBUG") != nil
        }}
     end
   end

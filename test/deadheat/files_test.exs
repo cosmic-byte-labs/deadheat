@@ -125,26 +125,6 @@ defmodule Deadheat.FilesTest do
                for(number <- 1..5, do: "lib/#{number}_test.exs") ++ ["and 3 more"]
     end
 
-    test "do not agree at the root of an umbrella project" do
-      File.mkdir_p!("apps/one/spec")
-      File.touch!("apps/one/spec/e_test.exs")
-
-      File.write!("apps/one/mix.exs", """
-      defmodule Deadheat.FilesTest.One.MixProject do
-        use Mix.Project
-        def project, do: [app: :one, version: "0.1.0", test_paths: ["spec"]]
-      end
-      """)
-
-      assert {:error, message} = Files.collect([], nil, apps_path: "apps")
-      assert named(message, "only \"mix test\" runs") == ["apps/one/spec/e_test.exs"]
-
-      assert named(message, "only the pattern finds") == [
-               "test/a_test.exs",
-               "test/sub/b_test.exs"
-             ]
-    end
-
     test "are not compared when patterns or a list are given" do
       project = [test_paths: ["lib"]]
       File.write!("list", "test/a_test.exs")

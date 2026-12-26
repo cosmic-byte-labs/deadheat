@@ -5,18 +5,18 @@ defmodule Deadheat.Lane.ProgressTest do
 
   @batch {:batch, 0}
 
-  test "a unit is unstarted until each of its async modules has started every run" do
+  test "all have started once each async module has started every run" do
     progress = load(%{A => :async, B => :async}, %{A => 2, B => 1})
-    assert Progress.unstarted(progress) == 1
+    refute Progress.all_started?(progress)
 
     progress = progress |> Progress.started(A, 0) |> Progress.started(B, 0)
-    assert Progress.unstarted(progress) == 1
-    assert Progress.unstarted(Progress.started(progress, A, 0)) == 0
+    refute Progress.all_started?(progress)
+    assert Progress.all_started?(Progress.started(progress, A, 0))
   end
 
   test "sync and grouped modules never hold back demand but do have to finish" do
     progress = load(%{A => :sync, B => :grouped})
-    assert Progress.unstarted(progress) == 0
+    assert Progress.all_started?(progress)
     assert Progress.finished_units(progress) == []
     assert Progress.ended_units(progress) == []
   end
@@ -28,7 +28,7 @@ defmodule Deadheat.Lane.ProgressTest do
       |> run(A, 0, 1)
       |> Progress.loaded(@batch, [{"a", %{A => :async}}])
 
-    assert Progress.unstarted(progress) == 0
+    assert Progress.all_started?(progress)
     assert Progress.finished_units(progress) == [@batch]
   end
 
@@ -44,7 +44,7 @@ defmodule Deadheat.Lane.ProgressTest do
 
   test "a module that never registered ends with the suite and has no duration" do
     progress = load(%{A => :async}, %{})
-    assert Progress.unstarted(progress) == 0
+    assert Progress.all_started?(progress)
     assert Progress.finished_units(progress) == []
     assert Progress.ended_units(progress) == [@batch]
     assert {[%{passed?: true, kind: :async, ms: nil}], _} = Progress.pop(progress, @batch)

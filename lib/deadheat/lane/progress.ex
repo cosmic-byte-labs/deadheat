@@ -81,15 +81,15 @@ defmodule Deadheat.Lane.Progress do
   end
 
   @doc """
-  The number of units with modules that ExUnit has yet to start.
+  Tells whether ExUnit has started every module that it can start by now.
 
   Only async modules without a group count: ExUnit holds back the others until
   loading has ended, so waiting for them would never end.
   """
-  @spec unstarted(t()) :: non_neg_integer()
-  def unstarted(progress) do
-    Enum.count(progress.units, fn {_unit, files} ->
-      not all_modules?(progress, files, &(&1.started >= &1.async))
+  @spec all_started?(t()) :: boolean()
+  def all_started?(progress) do
+    Enum.all?(progress.units, fn {_unit, files} ->
+      all_modules?(progress, files, &(&1.started >= &1.async))
     end)
   end
 

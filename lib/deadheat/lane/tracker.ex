@@ -20,8 +20,9 @@ defmodule Deadheat.Lane.Tracker do
   alias Deadheat.Lane.Progress
   alias Deadheat.Store
 
-  # The batch whose modules are being started, plus one more.
-  @max_unstarted 2
+  # In milliseconds: how often to look for an idle core, and for how long.
+  @look_every 100
+  @longest_look 10_000
 
   @type error :: Store.reason() | {:unfinished, [Store.unit()]}
 
@@ -71,9 +72,32 @@ defmodule Deadheat.Lane.Tracker do
   @spec loaded(pid(), Store.unit(), [Progress.loaded_file()]) :: :ok
   def loaded(tracker, unit, files), do: GenServer.cast(tracker, {:loaded, unit, files})
 
-  @doc "Blocks until the lane should claim another batch."
-  @spec await_demand(pid()) :: :ok | {:error, Store.reason()}
-  def await_demand(tracker), do: GenServer.call(tracker, :await_demand, :infinity)
+  @doc """
+  Blocks until the lane should claim another batch.
+
+  That is when every async module it has loaded has started and a core is idle.
+  With all cores busy a claimed batch would only slow down the ones that run,
+  while another lane may have a core to spare. ExUnit has more slots than there
+  are cores, so free slots alone do not tell.
+
+  A process that never stops working must not hold the lane up, so it claims in
+  any case once it has looked for an idle core for `longest_look` milliseconds.
+  """
+  @spec await_demand(pid(), non_neg_integer()) :: :ok | {:error, Store.reason()}
+  def await_demand(tracker, longest_look \\ @longest_look) do
+    with :ok <- GenServer.call(tracker, :await_started, :infinity),
+         do: await_core(longest_look)
+  end
+
+  defp await_core(time_left) do
+    # The calling process is one of the active ones.
+    if time_left > 0 and :erlang.statistics(:total_active_tasks) > System.schedulers_online() do
+      Process.sleep(@look_every)
+      await_core(time_left - @look_every)
+    else
+      :ok
+    end
+  end
 
   @doc """
   Marks the lane's share done. To be called after the suite has ended.
@@ -111,7 +135,7 @@ defmodule Deadheat.Lane.Tracker do
   end
 
   @impl true
-  def handle_call(:await_demand, from, state) do
+  def handle_call(:await_started, from, state) do
     {:noreply, answer_waiting(%{state | waiting: from})}
   end
 
@@ -134,7 +158,7 @@ defmodule Deadheat.Lane.Tracker do
   defp answer_waiting(state) do
     cond do
       state.error -> reply_waiting(state, {:error, state.error})
-      Progress.unstarted(state.progress) < @max_unstarted -> reply_waiting(state, :ok)
+      Progress.all_started?(state.progress) -> reply_waiting(state, :ok)
       true -> state
     end
   end

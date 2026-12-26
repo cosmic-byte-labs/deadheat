@@ -32,17 +32,32 @@ defmodule Deadheat.Lane.TrackerTest do
     %{store: store, tracker: tracker, config: config}
   end
 
-  test "asks for more only while fewer than two batches have modules to start", context do
-    %{tracker: tracker} = context
-    load(tracker, 0, "a", A)
-    assert Tracker.await_demand(tracker) == :ok
+  test "asks for more only when every loaded module has started", %{tracker: tracker} do
+    assert await_started(tracker) == :ok
 
-    load(tracker, 1, "b", B)
-    demand = Task.async(fn -> Tracker.await_demand(tracker) end)
+    load(tracker, 0, "a", A)
+    demand = Task.async(fn -> await_started(tracker) end)
     assert Task.yield(demand, 100) == nil
 
     Tracker.module_started(tracker, A, 0)
     assert Task.await(demand) == :ok
+  end
+
+  test "asks for more only when a core is idle, but does not wait forever", context do
+    %{tracker: tracker} = context
+    busy = for _ <- 0..System.schedulers_online(), do: spawn_link(&spin/0)
+
+    demand = Task.async(fn -> Tracker.await_demand(tracker, 60_000) end)
+    assert Task.yield(demand, 300) == nil
+    assert Tracker.await_demand(tracker, 200) == :ok
+    assert Task.yield(demand, 0) == nil
+
+    for pid <- busy do
+      Process.unlink(pid)
+      Process.exit(pid, :kill)
+    end
+
+    assert Task.await(demand, 30_000) == :ok
   end
 
   test "marks a batch done as soon as it finishes, the share only at the end", context do
@@ -52,7 +67,7 @@ defmodule Deadheat.Lane.TrackerTest do
     Tracker.loaded(tracker, {:share, 1}, [])
     load(tracker, 0, "a", A)
     finish_module(tracker, A)
-    assert Tracker.await_demand(tracker) == :ok
+    assert await_started(tracker) == :ok
     assert hash(conn, done) == %{"b0" => "passed"}
 
     assert Tracker.finish(tracker) == :ok
@@ -76,7 +91,7 @@ defmodule Deadheat.Lane.TrackerTest do
     Tracker.loaded(tracker, {:batch, 0}, [{"a", %{A => :async}}])
     Tracker.loaded(tracker, {:batch, 1}, [{"b", %{B => :async}}])
 
-    assert Tracker.await_demand(tracker) == :ok
+    assert await_started(tracker) == :ok
     assert hash(conn, key(run_key, "done")) == %{}
 
     assert Tracker.finish(tracker) == :ok
@@ -105,7 +120,7 @@ defmodule Deadheat.Lane.TrackerTest do
     %{tracker: tracker, store: store} = context
     load(tracker, 0, "a", A)
     load(tracker, 1, "b", B)
-    demand = Task.async(fn -> Tracker.await_demand(tracker) end)
+    demand = Task.async(fn -> await_started(tracker) end)
     assert Task.yield(demand, 50) == nil
 
     Redix.stop(store)
@@ -114,6 +129,11 @@ defmodule Deadheat.Lane.TrackerTest do
     assert {:error, %Redix.ConnectionError{}} = Task.await(demand)
     assert {:error, %Redix.ConnectionError{}} = Tracker.finish(tracker)
   end
+
+  # Does not look for an idle core, which depends on what else runs.
+  defp await_started(tracker), do: Tracker.await_demand(tracker, 0)
+
+  defp spin, do: spin()
 
   # As the lane reports a file with one async module.
   defp load(tracker, batch, path, module) do

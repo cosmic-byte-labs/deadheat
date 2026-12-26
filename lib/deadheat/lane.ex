@@ -9,10 +9,11 @@ defmodule Deadheat.Lane do
   are batches to claim.
 
   In pull mode the lane loads its fixed share, then claims batches one at a
-  time. It holds the batch being started plus one more, which leaves the rest
-  of the plan to the other lanes. `Deadheat.Lane.Tracker` works out when that
-  is and marks finished batches done from its own process, so the store is kept
-  up to date while the lane waits for the suite to end.
+  time: the next one when every module it has loaded has started and it has a
+  core to spare, which leaves the rest of the plan to the other lanes.
+  `Deadheat.Lane.Tracker` works out when that is and marks finished batches done
+  from its own process, so the store is kept up to date while the lane waits for
+  the suite to end.
 
   In static mode the lane loads the files it is given and uses no store.
 
@@ -27,8 +28,9 @@ defmodule Deadheat.Lane do
       `mix test`. A batch that holds one is marked done when the suite ends.
     * Compile warnings of a batch that is loaded while tests run can end up in
       the standard error that a test captures.
-    * A lane with many free ExUnit slots starts modules faster, so it claims more
-      of the plan than the others.
+    * A lane whose tests mostly wait, or keep a database or a browser busy rather
+      than the Erlang VM, claims for as long as it has free ExUnit slots. With
+      many slots and few files the first lane can claim most of the plan.
     * The project's `:test_paths`, `:test_pattern` and `:test_load_filters` do not
       choose the files. `Deadheat.Files` fails when the default pattern does not
       find the files that they name.

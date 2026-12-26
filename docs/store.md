@@ -137,8 +137,9 @@ lane can finish the share. A passed marker never changes. A lane whose
 done was refused does not write that batch's history.
 
 A batch is done when every test module that its files registered with
-ExUnit has finished. A file that registers none (no module, or only
-modules with `register: false`) is done without a duration.
+ExUnit has finished. A file without a test module is done with a duration
+of 0. One whose modules all have `register: false` is done without a
+duration.
 
 A lane sends a command again when the connection was lost, for up to 10
 seconds. A claim whose answer was lost is then claimed a second time: the

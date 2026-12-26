@@ -114,6 +114,19 @@ defmodule Deadheat.Lane.Progress do
 
   defp complete?(counts), do: counts.finished >= max(counts.registered, counts.started)
 
+  @doc """
+  Tells whether a loaded module started without having been registered.
+
+  ExUnit runs no such module, so its registrations are not being seen. Modules
+  outside the units do not count: a test helper's register before the lane looks.
+  """
+  @spec missed_registration?(t()) :: boolean()
+  def missed_registration?(progress) do
+    not Enum.all?(progress.units, fn {_unit, files} ->
+      all_modules?(progress, files, &(&1.registered > 0 or &1.started == 0))
+    end)
+  end
+
   @doc "Takes a finished unit out and tells what its files came to."
   @spec pop(t(), Store.unit()) :: {[outcome()], t()}
   def pop(progress, unit) do

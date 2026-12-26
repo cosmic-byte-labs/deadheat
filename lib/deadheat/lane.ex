@@ -180,6 +180,11 @@ defmodule Deadheat.Lane do
     "the suite ended before every test module had finished: #{names}"
   end
 
+  defp describe(:missed_registration) do
+    "ExUnit ran test modules that Deadheat did not see it register, so it cannot tell " <>
+      "whether all have run. This version of Deadheat does not support Elixir #{System.version()}"
+  end
+
   defp describe({:missing_files, paths}) do
     Enum.map_join(paths, "\n", &"#{&1} is in the plan but does not exist in this checkout")
   end

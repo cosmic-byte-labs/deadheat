@@ -24,7 +24,7 @@ defmodule Deadheat.Lane.Tracker do
   @look_every 100
   @longest_look 10_000
 
-  @type error :: Store.reason() | {:unfinished, [Store.unit()]}
+  @type error :: Store.reason() | {:unfinished, [Store.unit()]} | :missed_registration
 
   @spec start_link(Store.conn(), Config.t()) :: GenServer.on_start()
   def start_link(store, %Config{} = config), do: GenServer.start_link(__MODULE__, {store, config})
@@ -36,8 +36,7 @@ defmodule Deadheat.Lane.Tracker do
   only the last can be asked anything. The registration itself always tells, and
   it is the last word on what ExUnit runs. ExUnit offers no hook for it, so this
   looks at the server's messages with `:sys.install/2`. Should their form ever
-  change, nothing is reported and batches are marked done at the end of the suite
-  instead of one by one.
+  change, nothing is reported and `finish/1` fails.
   """
   @spec watch_registrations(pid()) :: :ok
   def watch_registrations(tracker) do
@@ -103,7 +102,8 @@ defmodule Deadheat.Lane.Tracker do
   Marks the lane's share done. To be called after the suite has ended.
 
   Fails when a unit still has unfinished modules, which happens when a module's
-  process was killed.
+  process was killed. Fails without marking the rest when ExUnit ran modules
+  whose registration was not seen, as it could then not tell which never ran.
   """
   @spec finish(pid()) :: :ok | {:error, error()}
   def finish(tracker), do: GenServer.call(tracker, :finish, :infinity)
@@ -141,7 +141,10 @@ defmodule Deadheat.Lane.Tracker do
 
   # The formatter has stopped by now, so all its events have been handled.
   def handle_call(:finish, _from, state) do
-    state = settle(state, Progress.ended_units(state.progress))
+    state =
+      if state.error == nil and Progress.missed_registration?(state.progress),
+        do: %{state | error: :missed_registration},
+        else: settle(state, Progress.ended_units(state.progress))
 
     reply =
       cond do

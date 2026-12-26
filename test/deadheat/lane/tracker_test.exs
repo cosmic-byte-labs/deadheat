@@ -99,6 +99,16 @@ defmodule Deadheat.Lane.TrackerTest do
     assert hash(conn, key(suite, "durations")) == %{}
   end
 
+  test "fails and marks nothing when registrations are not seen", context do
+    %{tracker: tracker, conn: conn, run_key: run_key} = context
+    Tracker.loaded(tracker, {:batch, 0}, [{"a", %{A => :async}}])
+    Tracker.loaded(tracker, {:batch, 1}, [{"b", %{B => :async}}])
+    finish_module(tracker, A)
+
+    assert Tracker.finish(tracker) == {:error, :missed_registration}
+    assert hash(conn, key(run_key, "done")) == %{}
+  end
+
   test "a lane that is not trusted writes its branch's durations", context do
     %{store: store, config: config, conn: conn, suite: suite} = context
     {:ok, tracker} = Tracker.start_link(store, %{config | trusted?: false})

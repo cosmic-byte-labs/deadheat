@@ -50,6 +50,15 @@ defmodule Deadheat.Lane.ProgressTest do
     assert {[%{passed?: true, kind: :async, ms: nil}], _} = Progress.pop(progress, @batch)
   end
 
+  test "a loaded module that starts unregistered means registrations are missed" do
+    progress = load(%{A => :async}, %{})
+    refute Progress.missed_registration?(progress)
+    assert Progress.missed_registration?(Progress.started(progress, A, 0))
+
+    # A module that a test helper defines.
+    refute Progress.missed_registration?(Progress.started(progress, Helper, 0))
+  end
+
   test "two modules with one name in a file must both finish, and either can fail it" do
     # Each registers by itself.
     progress =

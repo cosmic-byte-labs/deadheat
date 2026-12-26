@@ -224,7 +224,7 @@ fixed share again."
     #[test]
     fn only_passed_passes() {
         let mut run = complete();
-        run.done.insert("b1".into(), "".into());
+        run.done.insert("b1".into(), String::new());
         assert!(failure(&run).contains("batch 1, failed in lane 2"));
     }
 

@@ -158,10 +158,10 @@ fn transaction(command: &str, exec: &str) -> String {
 fn pretend_store(answers: &[&str], then: Then) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();
-    let answers: Vec<String> = answers.iter().map(|answer| answer.to_string()).collect();
+    let answers: Vec<String> = answers.iter().map(ToString::to_string).collect();
     thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        let receive = |stream: &mut TcpStream| stream.read(&mut [0; 65536]);
+        let receive = |stream: &mut TcpStream| stream.read(&mut vec![0; 65536]);
         for answer in answers {
             receive(&mut stream).unwrap();
             stream.write_all(answer.as_bytes()).unwrap();

@@ -210,7 +210,7 @@ impl<Env: Fn(&str) -> Option<String>> Given<Env> {
 
     /// The flag, else the first variable that is set, without surrounding
     /// white space: secrets are often stored with a newline. CI systems set
-    /// variables that do not apply to the empty string (GITHUB_HEAD_REF on a
+    /// variables that do not apply to the empty string (`GITHUB_HEAD_REF` on a
     /// push, a secret on a fork), so empty counts as not set.
     fn get(&self, flag: &str, variables: &[&str]) -> Option<String> {
         let given = self.flags.get(flag).cloned();

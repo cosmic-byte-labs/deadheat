@@ -34,7 +34,10 @@ defmodule Mix.Tasks.Deadheat.Test do
 
   use Mix.Task
 
-  alias Deadheat.{Config, Files, Lane, Static}
+  alias Deadheat.Config
+  alias Deadheat.Files
+  alias Deadheat.Lane
+  alias Deadheat.Static
 
   @failure_status 2
   @options [max_cases: :integer, seed: :integer, files_from: :string]
@@ -71,8 +74,8 @@ defmodule Mix.Tasks.Deadheat.Test do
   defp check_environment do
     if System.get_env("MIX_ENV") == nil and Mix.env() != :test do
       Mix.raise(
-        "\"mix deadheat.test\" is running in the \"#{Mix.env()}\" environment: set MIX_ENV=test " <>
-          "or add \"deadheat.test\": :test to :preferred_envs in \"def cli\" of your mix.exs"
+        ~s("mix deadheat.test" is running in the "#{Mix.env()}" environment: set MIX_ENV=test ) <>
+          ~s(or add "deadheat.test": :test to :preferred_envs in "def cli" of your mix.exs)
       )
     end
   end

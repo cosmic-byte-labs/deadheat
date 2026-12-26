@@ -6,7 +6,8 @@ defmodule Deadheat.Store do
   `format_error/1` turns an error reason into a message.
   """
 
-  alias Deadheat.Store.{CrashReports, URL}
+  alias Deadheat.Store.CrashReports
+  alias Deadheat.Store.URL
 
   @layout "1"
   @run_ttl 604_800
@@ -225,8 +226,8 @@ defmodule Deadheat.Store do
           :ok | {:error, reason()}
   def update_failed(conn, suite, branch, failed: failed, passed: passed) do
     key = history(suite, "branch:#{branch}:failed")
-    add = if failed != [], do: [["SADD", key | failed]], else: []
-    remove = if passed != [], do: [["SREM", key | passed]], else: []
+    add = if failed == [], do: [], else: [["SADD", key | failed]]
+    remove = if passed == [], do: [], else: [["SREM", key | passed]]
 
     case add ++ remove do
       [] -> :ok

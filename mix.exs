@@ -11,8 +11,15 @@ defmodule Deadheat.MixProject do
       # The fixture project's test files belong to its own suite.
       test_load_filters: [&(String.ends_with?(&1, "_test.exs") and not fixture?(&1))],
       test_ignore_filters: [&fixture?/1],
+      aliases: aliases(),
+      dialyzer: dialyzer(),
       deps: deps()
     ]
+  end
+
+  # `quality` shares the test build, so it also checks test/support.
+  def cli do
+    [preferred_envs: [quality: :test, credo: :test, dialyzer: :test, "deps.audit": :test]]
   end
 
   def application do
@@ -28,7 +35,38 @@ defmodule Deadheat.MixProject do
 
   defp deps do
     [
-      {:redix, "~> 1.5"}
+      {:redix, "~> 1.5"},
+      {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
+      {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
+      {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false},
+      {:styler, "~> 1.12", only: [:dev, :test], runtime: false}
+    ]
+  end
+
+  defp dialyzer do
+    [
+      flags: [:extra_return, :missing_return],
+      plt_add_apps: [:mix, :ex_unit],
+      plt_core_path: "priv/plts",
+      plt_local_path: "priv/plts"
+    ]
+  end
+
+  defp aliases do
+    [
+      # Without the option Credo also reads the .credo.exs of parent directories,
+      # and a worktree may lie inside another checkout.
+      credo: ["credo --config-file .credo.exs"],
+      # Compiling takes Hex off the code path, so its task goes first.
+      quality: [
+        "hex.audit",
+        "format --check-formatted",
+        "deps.unlock --check-unused",
+        "compile --warnings-as-errors",
+        "credo --strict",
+        "dialyzer",
+        "deps.audit"
+      ]
     ]
   end
 end

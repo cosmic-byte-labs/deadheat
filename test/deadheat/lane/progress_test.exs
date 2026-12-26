@@ -53,7 +53,8 @@ defmodule Deadheat.Lane.ProgressTest do
   test "two modules with one name in a file must both finish, and either can fail it" do
     # Each registers by itself.
     progress =
-      load(%{A => :async}, %{A => 1})
+      %{A => :async}
+      |> load(%{A => 1})
       |> Progress.registered(A, 1, true)
       |> Progress.started(A, ms(0))
       |> Progress.started(A, ms(0))
@@ -68,7 +69,8 @@ defmodule Deadheat.Lane.ProgressTest do
 
   test "a module name in two units is failed in both" do
     progress =
-      load(%{A => :async}, %{A => 2})
+      %{A => :async}
+      |> load(%{A => 2})
       |> Progress.loaded({:batch, 1}, [{"b", %{A => :async}}])
       |> run(A, 0, 1)
 
@@ -82,7 +84,8 @@ defmodule Deadheat.Lane.ProgressTest do
 
   test "a file's duration is the sum of its module runs, also when they overlap" do
     progress =
-      load(%{A => :async}, %{A => 2})
+      %{A => :async}
+      |> load(%{A => 2})
       |> Progress.started(A, ms(0))
       |> Progress.started(A, ms(10))
       |> Progress.finished(A, ms(50), false)
@@ -109,7 +112,8 @@ defmodule Deadheat.Lane.ProgressTest do
 
   test "one failed run fails the file" do
     progress =
-      load(%{A => :async}, %{A => 2})
+      %{A => :async}
+      |> load(%{A => 2})
       |> Progress.finished(A, 0, true)
       |> Progress.finished(A, 0, false)
 

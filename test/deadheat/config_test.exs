@@ -4,11 +4,7 @@ defmodule Deadheat.ConfigTest do
   alias Deadheat.Config
 
   @static %{"DEADHEAT_MODE" => "static", "DEADHEAT_LANE" => "2", "DEADHEAT_LANES" => "3"}
-  @pull %{
-          @static
-          | "DEADHEAT_MODE" => "pull"
-        }
-        |> Map.merge(%{
+  @pull Map.merge(%{@static | "DEADHEAT_MODE" => "pull"}, %{
           "DEADHEAT_RUN_KEY" => "api:123:1",
           "DEADHEAT_REDIS_URL" => "redis://localhost",
           "DEADHEAT_BRANCH" => "feature/x"

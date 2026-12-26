@@ -3,8 +3,9 @@ defmodule Deadheat.Lane.TrackerTest do
 
   import Deadheat.Test.Seed, only: [setup_suite: 1, hash: 2, key: 2]
 
-  alias Deadheat.{Config, Store}
+  alias Deadheat.Config
   alias Deadheat.Lane.Tracker
+  alias Deadheat.Store
   alias Deadheat.Test.Seed
 
   @moduletag :redis

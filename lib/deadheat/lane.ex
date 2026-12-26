@@ -34,8 +34,12 @@ defmodule Deadheat.Lane do
       find the files that they name.
   """
 
-  alias Deadheat.{Config, Files, Store}
-  alias Deadheat.Lane.{Formatter, Loader, Tracker}
+  alias Deadheat.Config
+  alias Deadheat.Files
+  alias Deadheat.Lane.Formatter
+  alias Deadheat.Lane.Loader
+  alias Deadheat.Lane.Tracker
+  alias Deadheat.Store
 
   @compiler_options [docs: false, debug_info: false, infer_signatures: false]
 
@@ -57,23 +61,25 @@ defmodule Deadheat.Lane do
   """
   @spec run_pull(Config.t(), [Path.t()], keyword()) :: {:ok, result()} | {:error, String.t()}
   def run_pull(%Config{mode: :pull} = config, files, compiler_options \\ []) do
-    with {:ok, store} <- Store.connect(config.redis_url),
-         {:ok, meta} <- Store.fetch_meta(store, config.run_key),
-         :ok <- check_meta(meta, config),
-         :ok <- check_files(meta, files),
-         {:ok, share} <- Store.fetch_share(store, config.run_key, config.lane) do
-      {:ok, tracker} = Tracker.start_link(store, config)
-      formatters = Keyword.fetch!(ExUnit.configuration(), :formatters)
-      ExUnit.configure(formatters: formatters ++ [Formatter], deadheat_tracker: tracker)
-      Tracker.watch_registrations(tracker)
+    result =
+      with {:ok, store} <- Store.connect(config.redis_url),
+           {:ok, meta} <- Store.fetch_meta(store, config.run_key),
+           :ok <- check_meta(meta, config),
+           :ok <- check_files(meta, files),
+           {:ok, share} <- Store.fetch_share(store, config.run_key, config.lane) do
+        {:ok, tracker} = Tracker.start_link(store, config)
+        formatters = Keyword.fetch!(ExUnit.configuration(), :formatters)
+        ExUnit.configure(formatters: formatters ++ [Formatter], deadheat_tracker: tracker)
+        Tracker.watch_registrations(tracker)
 
-      with {:ok, stats, counts} <-
-             run_suite(compiler_options, &load_pulled(&1, share, store, tracker, config, meta)),
-           :ok <- Tracker.finish(tracker) do
-        {:ok, Map.put(counts, :stats, stats)}
+        with {:ok, stats, counts} <-
+               run_suite(compiler_options, &load_pulled(&1, share, store, tracker, config, meta)),
+             :ok <- Tracker.finish(tracker) do
+          {:ok, Map.put(counts, :stats, stats)}
+        end
       end
-    end
-    |> format_error()
+
+    format_error(result)
   end
 
   @doc "Runs `paths` as a lane in static mode. See `run_pull/3` for the rest."
@@ -84,10 +90,12 @@ defmodule Deadheat.Lane do
            do: {:ok, %{batches: 0, files: length(paths)}}
     end
 
-    with {:ok, stats, counts} <- run_suite(compiler_options, load) do
-      {:ok, Map.put(counts, :stats, stats)}
-    end
-    |> format_error()
+    result =
+      with {:ok, stats, counts} <- run_suite(compiler_options, load) do
+        {:ok, Map.put(counts, :stats, stats)}
+      end
+
+    format_error(result)
   end
 
   # Runs the suite while `load` adds files to it.
@@ -162,7 +170,7 @@ defmodule Deadheat.Lane do
     "deadheat start planned other test files than this lane finds " <>
       "(#{planned} planned, #{found} found), so tests could be left out. No batch was claimed.\n" <>
       "  Start and the lanes must run in the same directory of the same checkout. Give " <>
-      "\"deadheat start\" and \"mix deadheat.test\" the same patterns or file list (--files-from)."
+      ~s{"deadheat start" and "mix deadheat.test" the same patterns or file list (--files-from).}
   end
 
   defp describe({:unfinished, units}) do

@@ -5,7 +5,8 @@ defmodule Deadheat.LaneTest do
   import Deadheat.Test.Seed, only: [setup_suite: 1, hash: 2, key: 2]
   import ExUnit.CaptureLog
 
-  alias Deadheat.{Config, Lane}
+  alias Deadheat.Config
+  alias Deadheat.Lane
   alias Deadheat.Test.Seed
 
   @moduletag :redis

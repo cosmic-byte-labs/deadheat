@@ -153,7 +153,8 @@ impl Store {
             .zip(&kinds)
             .map(|((path, (on_branch, on_suite)), kind)| File {
                 path,
-                duration_ms: duration(on_branch).or_else(|| duration(on_suite)),
+                duration_ms: duration(on_branch.as_deref())
+                    .or_else(|| duration(on_suite.as_deref())),
                 kind: match kind.as_deref() {
                     Some(b"async") => Some(Kind::Async),
                     Some(b"sync") => Some(Kind::Sync),
@@ -262,8 +263,8 @@ fn run_name(run_key: &str, name: &str) -> String {
 }
 
 /// A value that is not a sensible duration counts as not recorded.
-fn duration(value: &Option<Vec<u8>>) -> Option<u32> {
-    std::str::from_utf8(value.as_ref()?).ok()?.parse().ok()
+fn duration(value: Option<&[u8]>) -> Option<u32> {
+    std::str::from_utf8(value?).ok()?.parse().ok()
 }
 
 fn to_json(value: &impl serde::Serialize) -> Result<String, Error> {

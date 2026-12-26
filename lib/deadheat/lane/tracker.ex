@@ -16,8 +16,9 @@ defmodule Deadheat.Lane.Tracker do
 
   use GenServer
 
-  alias Deadheat.{Config, Store}
+  alias Deadheat.Config
   alias Deadheat.Lane.Progress
+  alias Deadheat.Store
 
   # The batch whose modules are being started, plus one more.
   @max_unstarted 2

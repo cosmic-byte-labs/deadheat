@@ -1,0 +1,27 @@
+# Settings of `cargo deny check`. Anything not set here has its default.
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+# Only what the dependencies need. One that offers a choice needs one match.
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause", # redis
+    "BSL-1.0",      # xxhash-rust
+    "MIT",
+    "Unicode-3.0",  # the icu crates, by way of url
+]
+
+[licenses.private]
+# The program itself is not published and has no license yet.
+ignore = true
+
+[bans]
+# A second version of a crate would only make the binary larger.
+multiple-versions = "deny"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

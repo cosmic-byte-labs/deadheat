@@ -284,10 +284,10 @@ mod tests {
 
     #[test]
     fn every_file_is_planned_once() {
-        let files: Vec<File> = (0..500)
+        let files: Vec<File> = (0..500u32)
             .map(|i| {
-                let kind = [None, Some(Kind::Async), Some(Kind::Sync)][i % 3];
-                let duration = (i % 7 != 0).then_some((i * i % 9001) as u32);
+                let kind = [None, Some(Kind::Async), Some(Kind::Sync)][i as usize % 3];
+                let duration = (i % 7 != 0).then_some(i * i % 9001);
                 file(&i.to_string(), duration, kind)
             })
             .collect();

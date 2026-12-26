@@ -82,8 +82,7 @@ defmodule Deadheat.Files do
 
     (project[:test_paths] || ["test"])
     |> Enum.flat_map(&if File.dir?(&1), do: Path.wildcard("#{&1}/**/#{pattern}"), else: [&1])
-    |> Enum.filter(&File.regular?/1)
-    |> Enum.filter(fn path -> Enum.any?(filters, &match(&1, path)) end)
+    |> Enum.filter(&(File.regular?(&1) and matches_any?(filters, &1)))
     |> Enum.map(fn path ->
       case normalise(path, root) do
         {:ok, relative} -> relative
@@ -94,6 +93,8 @@ defmodule Deadheat.Files do
     |> Enum.uniq()
   end
 
+  defp matches_any?(filters, path), do: Enum.any?(filters, &match(&1, path))
+
   defp match(filter, path) when is_binary(filter), do: path == filter
   defp match(filter, path) when is_function(filter, 1), do: filter.(path)
   defp match(%Regex{} = filter, path), do: Regex.match?(filter, path)
@@ -103,7 +104,7 @@ defmodule Deadheat.Files do
       "in this project" <>
       name_files("only \"mix test\" runs", left_out) <>
       name_files("only the pattern finds", extra) <>
-      "\n  Give \"deadheat start\" and \"mix deadheat.test\" the same patterns or file list " <>
+      ~s(\n  Give "deadheat start" and "mix deadheat.test" the same patterns or file list ) <>
       "(--files-from)."
   end
 

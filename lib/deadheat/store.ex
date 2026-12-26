@@ -118,13 +118,14 @@ defmodule Deadheat.Store do
     # A function does not show the password when it is printed.
     options = Keyword.replace_lazy(options, :password, &{:erlang, :apply, [fn -> &1 end, []]})
 
-    options = options ++ [sync_connect: true, backoff_initial: 100, backoff_max: 1_000]
-    deadline = System.monotonic_time(:millisecond) + @timeout
+    options =
+      options ++
+        [timeout: @timeout, sync_connect: true, backoff_initial: 100, backoff_max: 1_000]
 
     with {:error, {_, _, %{reason: reason}}} = error when reason in @unreachable <-
-           start_redix([timeout: @timeout] ++ options, address) do
+           start_redix(options, address) do
       if name?(options[:host]),
-        do: start_on_ipv6(options, address, deadline, error),
+        do: start_on_ipv6(options, address, error),
         else: error
     end
   end
@@ -132,11 +133,10 @@ defmodule Deadheat.Store do
   defp name?(host), do: match?({:error, _}, :inet.parse_address(to_charlist(host)))
 
   # Redix tries only the IPv4 addresses of a name, the deadheat program all of
-  # them. Both attempts together take no longer than one.
-  defp start_on_ipv6(options, address, deadline, {:error, {_, _, %{reason: ipv4}}} = error) do
-    left = max(deadline - System.monotonic_time(:millisecond), 1)
-
-    case start_redix([timeout: left, socket_opts: [:inet6]] ++ options, address) do
+  # them. Redix keeps the timeout for connecting again, so it must not be what the
+  # first attempt has left.
+  defp start_on_ipv6(options, address, {:error, {_, _, %{reason: ipv4}}} = error) do
+    case start_redix([socket_opts: [:inet6]] ++ options, address) do
       # Few names have an IPv6 address, so the first error says more.
       {:error, {_, _, %{reason: ipv6}}} when ipv6 in @unreachable and ipv4 != :nxdomain -> error
       result -> result

@@ -11,11 +11,46 @@ defmodule Deadheat.Store.ConnectionTest do
   @pong "+PONG\r\n"
   @refused "-WRONGPASS invalid username-password pair or user is disabled.\r\n"
 
+  @ipv6 {0, 0, 0, 0, 0, 0, 0, 1}
+  @no_ipv6 :inet.getaddr(~c"localhost", :inet6) != {:ok, @ipv6} or
+             match?({:error, _}, :gen_tcp.listen(0, ip: @ipv6))
+
   test "says which store cannot be reached" do
     assert {:error, reason} = Store.connect("redis://someone:secret@127.0.0.1:1")
 
     assert Store.format_error(reason) ==
              "cannot connect to the store at 127.0.0.1:1: connection refused"
+  end
+
+  test "says why a name cannot be reached" do
+    assert {:error, reason} = Store.connect("redis://localhost:1")
+
+    assert Store.format_error(reason) ==
+             "cannot connect to the store at localhost:1: connection refused"
+  end
+
+  for host <- ["localhost", "[::1]"] do
+    @tag skip: @no_ipv6
+    test "finds a store that listens on IPv6 only at #{host}" do
+      port = FakeStore.start([[@ok, @pong, @ok]], @ipv6)
+      assert {:ok, store} = Store.connect("redis://someone:secret@#{unquote(host)}:#{port}")
+      assert :ok = Store.record_kinds(store, "s", [{"a", :async}])
+    end
+  end
+
+  @tag skip: @no_ipv6
+  test "a login refused over IPv6 is reported and stays out of the log" do
+    port = FakeStore.start([[@refused]], @ipv6)
+
+    log =
+      capture_log(fn ->
+        assert {:error, reason} = Store.connect("redis://someone:secret@localhost:#{port}")
+
+        assert Store.format_error(reason) =~
+                 "the store at localhost:#{port} refused the connection: WRONGPASS"
+      end)
+
+    assert_clean(log)
   end
 
   test "says what is wrong with the URL" do

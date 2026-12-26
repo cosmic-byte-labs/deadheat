@@ -6,6 +6,8 @@ defmodule Deadheat.Store.URL do
   message repeats the URL, as it may hold a password.
   """
 
+  @max_database 0x7FFF_FFFF_FFFF_FFFF
+
   @doc "Returns the options for `Redix.start_link/1` and the address to name in messages."
   @spec parse(String.t()) ::
           {:ok, keyword(), address :: String.t()} | {:error, message :: String.t()}
@@ -13,6 +15,7 @@ defmodule Deadheat.Store.URL do
     with {:ok, uri} <- split(url),
          :ok <- check_scheme(uri.scheme),
          :ok <- check_host(uri),
+         :ok <- check_login(uri.userinfo || ""),
          {:ok, database} <- database(uri.path || "") do
       port = uri.port || 6379
       ipv6? = String.contains?(uri.host, ":")
@@ -57,11 +60,32 @@ defmodule Deadheat.Store.URL do
   defp check_host(%{port: port}) when port != nil and port not in 1..65_535,
     do: {:error, "the store URL is not valid: the port must be between 1 and 65535"}
 
-  defp check_host(_), do: :ok
+  defp check_host(%{host: host}) do
+    ipv6 = :inet.parse_ipv6strict_address(to_charlist(host))
+
+    cond do
+      # Only this spelling of the IPv4 one, as in the deadheat program.
+      host == "0.0.0.0" or ipv6 == {:ok, {0, 0, 0, 0, 0, 0, 0, 0}} ->
+        {:error, "the store URL is not valid: the host is a wildcard address"}
+
+      # URI takes what follows the "]" for a part of the host.
+      String.contains?(host, ":") and ipv6 == {:error, :einval} ->
+        {:error, "the store URL is not valid: the IPv6 address is wrong"}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp check_login(userinfo) do
+    if userinfo |> URI.decode() |> String.valid?(),
+      do: :ok,
+      else: {:error, "the store URL is not valid: the user name or password is not valid UTF-8"}
+  end
 
   defp database(path) do
     case path |> String.trim("/") |> Integer.parse() do
-      {database, ""} when database >= 0 -> {:ok, database}
+      {database, ""} when database in 0..@max_database -> {:ok, database}
       :error when path in ["", "/"] -> {:ok, 0}
       _ -> {:error, "the store URL is not valid: the database must be a number"}
     end

@@ -6,10 +6,10 @@ defmodule Deadheat.Test.FakeStore do
 
   Each reply answers one request. A connection is closed after its last reply;
   `:close` closes it with the request unanswered. A function is given the request
-  and returns the reply. Returns the port.
+  and returns the reply. Returns the port, which is open on `ip` only.
   """
-  def start(connections) do
-    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+  def start(connections, ip \\ {127, 0, 0, 1}) do
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: ip])
     {:ok, port} = :inet.port(listener)
 
     ExUnit.Callbacks.start_supervised!(

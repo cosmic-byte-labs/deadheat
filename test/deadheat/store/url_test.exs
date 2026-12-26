@@ -31,10 +31,17 @@ defmodule Deadheat.Store.URLTest do
           {"redis://:secret@h:70000", "the port must be"},
           {"redis://:secret@h/secret", "the database must be a number"},
           {"redis://:secret@h/-1", "the database must be a number"},
+          {"redis://:secret@h/9223372036854775808", "the database must be a number"},
+          {"redis://:secret@[::1]2", "the IPv6 address is wrong"},
           {"redis://:se#cret@h", "percent-encoded"},
           {"redis://secret:12/cret@h", "percent-encoded"},
           {"redis://secret:12#cret@h", "percent-encoded"},
-          {"redis://:secret@secret@h", "percent-encoded"}
+          {"redis://:secret@secret@h", "percent-encoded"},
+          {"redis://:secret%ff@h", "not valid UTF-8"},
+          {"redis://secret%ff@h", "not valid UTF-8"},
+          {"redis://:secret@0.0.0.0", "wildcard address"},
+          {"redis://:secret@[::]", "wildcard address"},
+          {"redis://[0:0::0]", "wildcard address"}
         ] do
       assert {:error, error} = URL.parse(url)
       assert error =~ message

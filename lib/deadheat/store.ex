@@ -1,0 +1,371 @@
+defmodule Deadheat.Store do
+  @moduledoc """
+  The Redis operations of a lane, as laid down in `docs/store.md`.
+
+  Every function answers a tagged tuple and never raises on a store problem;
+  `format_error/1` turns an error reason into a message.
+  """
+
+  alias Deadheat.Store.{CrashReports, URL}
+
+  @layout "1"
+  @run_ttl 604_800
+  @branch_ttl 14 * 24 * 60 * 60
+
+  # In milliseconds: for one answer, and for getting a lost connection back.
+  @timeout 5_000
+  @retry_for 10_000
+  @retry_every 100
+
+  @claim """
+  local i = tonumber(redis.call('GET', KEYS[2]))
+  if not i then return {'gone'} end
+  if i >= tonumber(ARGV[3]) then return {'finished'} end
+  local batch = redis.call('LINDEX', KEYS[1], i)
+  if not batch then return {'gone'} end
+  redis.call('INCR', KEYS[2])
+  redis.call('HSET', KEYS[3], tostring(i), ARGV[1])
+  redis.call('EXPIRE', KEYS[3], ARGV[2])
+  return {'batch', tostring(i), batch}
+  """
+
+  @done """
+  local id = ARGV[1]
+  if string.sub(id, 1, 1) == 'b' then
+    if redis.call('HGET', KEYS[1], string.sub(id, 2)) ~= ARGV[2] then return 0 end
+  else
+    if string.sub(id, 2) ~= ARGV[2] then return 0 end
+  end
+  if redis.call('HGET', KEYS[2], id) == 'passed' then return 0 end
+  redis.call('HSET', KEYS[2], id, ARGV[3])
+  redis.call('EXPIRE', KEYS[2], ARGV[4])
+  return 1
+  """
+
+  @record_durations """
+  for i = 2, #ARGV, 2 do
+    local old = tonumber(redis.call('HGET', KEYS[1], ARGV[i]))
+    local m = tonumber(ARGV[i + 1])
+    local new = m
+    if old then new = math.floor(old + (m - old) / 3 + 0.5) end
+    redis.call('HSET', KEYS[1], ARGV[i], tostring(new))
+  end
+  if tonumber(ARGV[1]) > 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
+  return (#ARGV - 1) / 2
+  """
+
+  @type conn :: pid()
+  @type run_key :: String.t()
+  @type lane :: pos_integer()
+
+  @typedoc "What a lane finishes: a claimed batch or its fixed share."
+  @type unit :: {:batch, index :: non_neg_integer()} | {:share, lane()}
+
+  @type meta :: %{
+          suite: String.t(),
+          branch: String.t(),
+          lanes: pos_integer(),
+          batches: non_neg_integer(),
+          files: non_neg_integer(),
+          files_sha256: String.t()
+        }
+
+  @type reason ::
+          Exception.t()
+          | {:invalid_url, message :: String.t()}
+          | {:no_connection, address :: String.t(), Exception.t() | term()}
+          | :run_not_found
+          | :run_lost
+          | :files_unknown
+          | :share_not_found
+          | {:unsupported_layout, String.t() | nil}
+          | {:malformed, what :: String.t()}
+
+  @doc """
+  Connects to the Redis at `url`.
+
+  Fails when the server cannot be reached or refuses the login.
+  """
+  @spec connect(String.t()) :: {:ok, conn()} | {:error, reason()}
+  def connect(url) do
+    with {:ok, options, address} <- URL.parse(url),
+         {:ok, conn} <- start_connection(options, address),
+         {:ok, "PONG"} <- command(conn, ["PING"]) do
+      {:ok, conn}
+    else
+      {:error, message} when is_binary(message) -> {:error, {:invalid_url, message}}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  # A connection that fails takes the process linked to it down, so exits are
+  # trapped until it is unlinked. Later failures are errors of the next command.
+  defp start_connection(options, address) do
+    {:ok, _} = Application.ensure_all_started(:redix)
+    CrashReports.silence()
+
+    # A function does not show the password when it is printed.
+    options = Keyword.replace_lazy(options, :password, &{:erlang, :apply, [fn -> &1 end, []]})
+
+    options =
+      options ++
+        [timeout: @timeout, sync_connect: true, backoff_initial: 100, backoff_max: 1_000]
+
+    trapping? = Process.flag(:trap_exit, true)
+
+    try do
+      case Redix.start_link(options) do
+        {:ok, conn} ->
+          Process.unlink(conn)
+          {:ok, conn}
+
+        {:error, error} ->
+          receive do: ({:EXIT, _pid, ^error} -> :ok), after: (0 -> :ok)
+          {:error, {:no_connection, address, error}}
+      end
+    after
+      Process.flag(:trap_exit, trapping?)
+    end
+  end
+
+  @doc "Reads the description of a run and checks that this library understands its layout."
+  @spec fetch_meta(conn(), run_key()) :: {:ok, meta()} | {:error, reason()}
+  def fetch_meta(conn, run_key) do
+    with {:ok, fields} <- command(conn, ["HGETALL", run(run_key, "meta")]) do
+      case fields |> Enum.chunk_every(2) |> Map.new(&List.to_tuple/1) do
+        meta when meta == %{} -> {:error, :run_not_found}
+        %{"layout" => @layout} = meta -> parse_meta(meta)
+        meta -> {:error, {:unsupported_layout, meta["layout"]}}
+      end
+    end
+  end
+
+  @doc "Reads the files a lane runs whatever it claims."
+  @spec fetch_share(conn(), run_key(), lane()) :: {:ok, [Path.t()]} | {:error, reason()}
+  def fetch_share(conn, run_key, lane) do
+    case command(conn, ["HGET", run(run_key, "shares"), to_string(lane)]) do
+      {:ok, nil} -> {:error, :share_not_found}
+      {:ok, json} -> parse_files(json, "share of lane #{lane}")
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc """
+  Claims the next batch of the run for `lane`. `batches` is the count from the
+  run's description.
+  """
+  @spec claim(conn(), run_key(), lane(), non_neg_integer()) ::
+          {:ok, {:batch, non_neg_integer(), [Path.t()]}} | {:ok, :finished} | {:error, reason()}
+  def claim(conn, run_key, lane, batches) do
+    keys = [run(run_key, "plan"), run(run_key, "next"), run(run_key, "holders")]
+
+    case eval(conn, @claim, keys, [lane, @run_ttl, batches]) do
+      {:ok, ["finished"]} ->
+        {:ok, :finished}
+
+      {:ok, ["gone"]} ->
+        {:error, :run_lost}
+
+      {:ok, ["batch", index, json]} ->
+        with {:ok, files} <- parse_files(json, "batch #{index}") do
+          {:ok, {:batch, String.to_integer(index), files}}
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  @doc """
+  Marks a batch or share done.
+
+  Answers `:refused` when `lane` does not hold it or it already passed.
+  """
+  @spec done(conn(), run_key(), unit(), lane(), :passed | :failed) ::
+          {:ok, :applied | :refused} | {:error, reason()}
+  def done(conn, run_key, unit, lane, result) do
+    keys = [run(run_key, "holders"), run(run_key, "done")]
+
+    case eval(conn, @done, keys, [unit_id(unit), lane, result, @run_ttl]) do
+      {:ok, 1} -> {:ok, :applied}
+      {:ok, 0} -> {:ok, :refused}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc "Moves the stored durations a third of the way towards the measured ones (in ms)."
+  @spec record_durations(conn(), String.t(), :trusted | {:branch, String.t()}, [
+          {Path.t(), non_neg_integer()}
+        ]) :: :ok | {:error, reason()}
+  def record_durations(_conn, _suite, _scope, []), do: :ok
+
+  def record_durations(conn, suite, scope, durations) do
+    {key, ttl} =
+      case scope do
+        :trusted -> {history(suite, "durations"), 0}
+        {:branch, branch} -> {history(suite, "branch:#{branch}:durations"), @branch_ttl}
+      end
+
+    pairs = Enum.flat_map(durations, &Tuple.to_list/1)
+    with {:ok, _count} <- eval(conn, @record_durations, [key], [ttl | pairs]), do: :ok
+  end
+
+  @doc "Records how ExUnit schedules each file."
+  @spec record_kinds(conn(), String.t(), [{Path.t(), :async | :sync | :grouped}]) ::
+          :ok | {:error, reason()}
+  def record_kinds(_conn, _suite, []), do: :ok
+
+  def record_kinds(conn, suite, kinds) do
+    pairs = Enum.flat_map(kinds, fn {path, kind} -> [path, to_string(kind)] end)
+    with {:ok, _} <- command(conn, ["HSET", history(suite, "kinds") | pairs]), do: :ok
+  end
+
+  @doc "Adds the files that failed to the branch's failed set and removes those that passed."
+  @spec update_failed(conn(), String.t(), String.t(), failed: [Path.t()], passed: [Path.t()]) ::
+          :ok | {:error, reason()}
+  def update_failed(conn, suite, branch, failed: failed, passed: passed) do
+    key = history(suite, "branch:#{branch}:failed")
+    add = if failed != [], do: [["SADD", key | failed]], else: []
+    remove = if passed != [], do: [["SREM", key | passed]], else: []
+
+    case add ++ remove do
+      [] -> :ok
+      commands -> pipeline(conn, commands ++ [["EXPIRE", key, to_string(@branch_ttl)]])
+    end
+  end
+
+  @doc "Describes an error reason for people."
+  @spec format_error(reason()) :: String.t()
+  def format_error({:invalid_url, message}), do: message
+
+  def format_error({:no_connection, address, %{reason: %Redix.Error{message: message}}}),
+    do: "the store at #{address} refused the connection: #{message}"
+
+  def format_error({:no_connection, address, %{reason: :timeout}}),
+    do: "the store at #{address} did not answer in #{div(@timeout, 1000)} seconds"
+
+  def format_error({:no_connection, address, error}) when is_exception(error),
+    do: "cannot connect to the store at #{address}: #{Exception.message(error)}"
+
+  # The connection process crashed on what it read.
+  def format_error({:no_connection, address, _crash}),
+    do: "what listens at #{address} does not answer like a Redis server"
+
+  def format_error(%Redix.ConnectionError{reason: :timeout}),
+    do: "the store did not answer in #{div(@timeout, 1000)} seconds"
+
+  def format_error(%Redix.ConnectionError{}),
+    do: "the connection to the store was lost and could not be made again"
+
+  def format_error(:run_lost) do
+    "the store lost part of the run: it was restarted without its data, or it dropped keys. " <>
+      "Run all jobs again to start a new run"
+  end
+
+  def format_error(:run_not_found),
+    do: "the run was not found in the store: it has expired or was never started"
+
+  def format_error(:files_unknown) do
+    "the run does not say which test files it was planned for (files_sha256): it was written " <>
+      "by an older deadheat start, or it is damaged. Update deadheat and run all jobs again"
+  end
+
+  def format_error(:share_not_found), do: "the run has no share for this lane"
+
+  def format_error({:unsupported_layout, layout}) do
+    "the run was written in store layout #{layout || "(none)"} but this version of the " <>
+      "deadheat library reads layout #{@layout}: update deadheat"
+  end
+
+  def format_error({:malformed, what}), do: "the store holds a malformed #{what}"
+  def format_error(error) when is_exception(error), do: "store: " <> Exception.message(error)
+
+  # Keys
+
+  defp run(run_key, name), do: "deadheat:{#{run_key}}:#{name}"
+  defp history(suite, name), do: "deadheat:{#{suite}}:#{name}"
+
+  defp unit_id({:batch, index}), do: "b#{index}"
+  defp unit_id({:share, lane}), do: "s#{lane}"
+
+  # Values
+
+  defp parse_meta(meta) when not is_map_key(meta, "files_sha256"), do: {:error, :files_unknown}
+
+  defp parse_meta(meta) do
+    with %{"suite" => suite, "branch" => branch, "files_sha256" => files_sha256} <- meta,
+         %{"lanes" => lanes, "batches" => batches, "files" => files} <- meta,
+         {lanes, ""} <- Integer.parse(lanes),
+         {batches, ""} <- Integer.parse(batches),
+         {files, ""} <- Integer.parse(files) do
+      {:ok,
+       %{
+         suite: suite,
+         branch: branch,
+         lanes: lanes,
+         batches: batches,
+         files: files,
+         files_sha256: files_sha256
+       }}
+    else
+      _ -> {:error, {:malformed, "run description"}}
+    end
+  end
+
+  defp parse_files(json, what) do
+    case JSON.decode(json) do
+      {:ok, %{"files" => files}} when is_list(files) -> {:ok, files}
+      _ -> {:error, {:malformed, what}}
+    end
+  end
+
+  # Commands
+
+  defp eval(conn, script, keys, args) do
+    command(conn, ["EVAL", script, length(keys)] ++ keys ++ args)
+  end
+
+  defp command(conn, command) do
+    command = Enum.map(command, &to_string/1)
+    request(conn, fn -> Redix.command(conn, command, timeout: @timeout) end)
+  end
+
+  defp pipeline(conn, commands) do
+    with {:ok, results} <-
+           request(conn, fn -> Redix.pipeline(conn, commands, timeout: @timeout) end) do
+      Enum.find_value(results, :ok, &if(is_exception(&1), do: {:error, &1}))
+    end
+  end
+
+  # Sends a command again when the connection was closed, until Redix has made a
+  # new one. `:closed` means that it was never sent. After `:disconnected` it may
+  # have run and only the answer was lost. Sending it again is still right:
+  #
+  #   * a claim takes the next batch. The lost one stays with this lane, never
+  #     runs, and `deadheat check` names it. No batch runs twice.
+  #   * a done that did apply is refused, so the batch is without history.
+  #   * durations move twice towards the same measurement.
+  #   * anything else has the same effect once or twice.
+  defp request(conn, fun, deadline \\ nil) do
+    result = guard_exit(fun)
+    now = System.monotonic_time(:millisecond)
+    deadline = deadline || now + @retry_for
+
+    with {:error, %Redix.ConnectionError{reason: reason}} when reason in [:closed, :disconnected] <-
+           result,
+         true <- now < deadline and Process.alive?(conn) do
+      Process.sleep(@retry_every)
+      request(conn, fun, deadline)
+    else
+      _ -> result
+    end
+  end
+
+  # Redix exits the caller when the connection process is gone.
+  defp guard_exit(fun) do
+    fun.()
+  catch
+    :exit, {:redix_exited_during_call, reason} when is_exception(reason) -> {:error, reason}
+    :exit, _ -> {:error, %Redix.ConnectionError{reason: :closed}}
+  end
+end

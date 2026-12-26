@@ -237,8 +237,8 @@ lane fails before it claims anything.
 
 When a lane is given neither patterns nor a file list, it also compares
 the default pattern's files with the files `mix test` would run in this
-project (`:test_paths`, `:test_pattern`, `:test_load_filters`,
-`:test_ignore_filters`). When they differ, the lane fails in either mode,
+project (`:test_paths`, `:test_pattern`, `:test_load_filters`; in an
+umbrella, those of its apps). When they differ, the lane fails in either mode,
 names a few of the files, and says to give start and the lanes patterns or
 a file list. Tests that `mix test` runs must not be left out silently.
 

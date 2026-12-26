@@ -1,0 +1,127 @@
+defmodule Deadheat.Lane.TrackerTest do
+  use ExUnit.Case, async: true
+
+  import Deadheat.Test.Seed, only: [setup_suite: 1, hash: 2, key: 2]
+
+  alias Deadheat.{Config, Store}
+  alias Deadheat.Lane.Tracker
+  alias Deadheat.Test.Seed
+
+  @moduletag :redis
+
+  setup :setup_suite
+
+  setup %{conn: conn, suite: suite, run_key: run_key} do
+    Seed.run(conn, run_key, batches: [["a"], ["b"]], shares: [[]])
+    for _ <- 1..2, do: {:ok, {:batch, _, _}} = Store.claim(conn, run_key, 1, 2)
+
+    {:ok, store} = Store.connect(Seed.url())
+
+    config = %Config{
+      mode: :pull,
+      lane: 1,
+      lanes: 1,
+      run_key: run_key,
+      suite: suite,
+      branch: "main",
+      trusted?: true
+    }
+
+    {:ok, tracker} = Tracker.start_link(store, config)
+    %{store: store, tracker: tracker, config: config}
+  end
+
+  test "asks for more only while fewer than two batches have modules to start", context do
+    %{tracker: tracker} = context
+    load(tracker, 0, "a", A)
+    assert Tracker.await_demand(tracker) == :ok
+
+    load(tracker, 1, "b", B)
+    demand = Task.async(fn -> Tracker.await_demand(tracker) end)
+    assert Task.yield(demand, 100) == nil
+
+    Tracker.module_started(tracker, A, 0)
+    assert Task.await(demand) == :ok
+  end
+
+  test "marks a batch done as soon as it finishes, the share only at the end", context do
+    %{tracker: tracker, conn: conn, run_key: run_key} = context
+    done = key(run_key, "done")
+
+    Tracker.loaded(tracker, {:share, 1}, [])
+    load(tracker, 0, "a", A)
+    finish_module(tracker, A)
+    assert Tracker.await_demand(tracker) == :ok
+    assert hash(conn, done) == %{"b0" => "passed"}
+
+    assert Tracker.finish(tracker) == :ok
+    assert hash(conn, done) == %{"b0" => "passed", "s1" => "passed"}
+  end
+
+  test "writes no history when done is refused", context do
+    %{tracker: tracker, conn: conn, run_key: run_key, suite: suite} = context
+    Redix.command!(conn, ["HSET", key(run_key, "holders"), "0", "2"])
+
+    load(tracker, 0, "a", A)
+    finish_module(tracker, A)
+    assert Tracker.finish(tracker) == :ok
+    assert hash(conn, key(run_key, "done")) == %{}
+    assert hash(conn, key(suite, "durations")) == %{}
+    assert hash(conn, key(suite, "kinds")) == %{}
+  end
+
+  test "batches of modules that never registered ask for more and pass at the end", context do
+    %{tracker: tracker, conn: conn, run_key: run_key, suite: suite} = context
+    Tracker.loaded(tracker, {:batch, 0}, [{"a", %{A => :async}}])
+    Tracker.loaded(tracker, {:batch, 1}, [{"b", %{B => :async}}])
+
+    assert Tracker.await_demand(tracker) == :ok
+    assert hash(conn, key(run_key, "done")) == %{}
+
+    assert Tracker.finish(tracker) == :ok
+    assert hash(conn, key(run_key, "done")) == %{"b0" => "passed", "b1" => "passed"}
+    assert hash(conn, key(suite, "durations")) == %{}
+  end
+
+  test "a lane that is not trusted writes its branch's durations", context do
+    %{store: store, config: config, conn: conn, suite: suite} = context
+    {:ok, tracker} = Tracker.start_link(store, %{config | trusted?: false})
+    load(tracker, 0, "a", A)
+    finish_module(tracker, A)
+    assert Tracker.finish(tracker) == :ok
+
+    assert hash(conn, key(suite, "durations")) == %{}
+    assert hash(conn, key(suite, "branch:main:durations")) == %{"a" => "0"}
+  end
+
+  test "names the batches that never finished", %{tracker: tracker} do
+    load(tracker, 0, "a", A)
+    Tracker.module_started(tracker, A, 0)
+    assert Tracker.finish(tracker) == {:error, {:unfinished, [{:batch, 0}]}}
+  end
+
+  test "reports a lost store to a lane waiting for demand", context do
+    %{tracker: tracker, store: store} = context
+    load(tracker, 0, "a", A)
+    load(tracker, 1, "b", B)
+    demand = Task.async(fn -> Tracker.await_demand(tracker) end)
+    assert Task.yield(demand, 50) == nil
+
+    Redix.stop(store)
+    # Module A finishes without its start having been seen, so demand stays low.
+    Tracker.module_finished(tracker, A, 0, false)
+    assert {:error, %Redix.ConnectionError{}} = Task.await(demand)
+    assert {:error, %Redix.ConnectionError{}} = Tracker.finish(tracker)
+  end
+
+  # As the lane reports a file with one async module.
+  defp load(tracker, batch, path, module) do
+    Tracker.registered(tracker, module, 1, true)
+    Tracker.loaded(tracker, {:batch, batch}, [{path, %{module => :async}}])
+  end
+
+  defp finish_module(tracker, module) do
+    Tracker.module_started(tracker, module, 0)
+    Tracker.module_finished(tracker, module, 0, false)
+  end
+end

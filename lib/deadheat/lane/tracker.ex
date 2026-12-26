@@ -1,0 +1,184 @@
+defmodule Deadheat.Lane.Tracker do
+  @moduledoc """
+  The bookkeeping process of a pulling lane.
+
+  It learns from the lane which units were loaded, from ExUnit how often it will
+  run each module, and from the formatter which modules started and finished.
+  From that it
+
+    * tells the lane when to claim another batch;
+    * marks each batch done and writes its history the moment its last module
+      finishes, also while the lane itself is blocked waiting for the suite.
+
+  Once the store fails it writes nothing more and answers every question with
+  that error.
+  """
+
+  use GenServer
+
+  alias Deadheat.{Config, Store}
+  alias Deadheat.Lane.Progress
+
+  # The batch whose modules are being started, plus one more.
+  @max_unstarted 2
+
+  @type error :: Store.reason() | {:unfinished, [Store.unit()]}
+
+  @spec start_link(Store.conn(), Config.t()) :: GenServer.on_start()
+  def start_link(store, %Config{} = config), do: GenServer.start_link(__MODULE__, {store, config})
+
+  @doc """
+  Makes ExUnit's server report the test modules that register with it.
+
+  A module keeps no trace of `register: false`, and of two modules with one name
+  only the last can be asked anything. The registration itself always tells, and
+  it is the last word on what ExUnit runs. ExUnit offers no hook for it, so this
+  looks at the server's messages with `:sys.install/2`. Should their form ever
+  change, nothing is reported and batches are marked done at the end of the suite
+  instead of one by one.
+  """
+  @spec watch_registrations(pid()) :: :ok
+  def watch_registrations(tracker) do
+    :sys.install(ExUnit.Server, {&registration/3, tracker})
+  end
+
+  defp registration(tracker, {:in, {:"$gen_call", _from, {:add, async?, group, runs}}}, _extra) do
+    with [{module, _parameters} | _] <- runs do
+      registered(tracker, module, length(runs), async? and group == nil)
+    end
+
+    tracker
+  end
+
+  defp registration(tracker, _event, _extra), do: tracker
+
+  @doc "Reports a module that ExUnit is going to run `runs` times."
+  @spec registered(pid(), module(), pos_integer(), boolean()) :: :ok
+  def registered(tracker, module, runs, async?),
+    do: GenServer.cast(tracker, {:registered, module, runs, async?})
+
+  @doc "Reports a module start. Called by the formatter."
+  @spec module_started(pid(), module(), integer()) :: :ok
+  def module_started(tracker, module, at), do: GenServer.cast(tracker, {:started, module, at})
+
+  @doc "Reports a module finish. Called by the formatter."
+  @spec module_finished(pid(), module(), integer(), boolean()) :: :ok
+  def module_finished(tracker, module, at, failed?),
+    do: GenServer.cast(tracker, {:finished, module, at, failed?})
+
+  @doc "Reports that a unit's files have been loaded."
+  @spec loaded(pid(), Store.unit(), [Progress.loaded_file()]) :: :ok
+  def loaded(tracker, unit, files), do: GenServer.cast(tracker, {:loaded, unit, files})
+
+  @doc "Blocks until the lane should claim another batch."
+  @spec await_demand(pid()) :: :ok | {:error, Store.reason()}
+  def await_demand(tracker), do: GenServer.call(tracker, :await_demand, :infinity)
+
+  @doc """
+  Marks the lane's share done. To be called after the suite has ended.
+
+  Fails when a unit still has unfinished modules, which happens when a module's
+  process was killed.
+  """
+  @spec finish(pid()) :: :ok | {:error, error()}
+  def finish(tracker), do: GenServer.call(tracker, :finish, :infinity)
+
+  @impl true
+  def init({store, config}) do
+    {:ok, %{store: store, config: config, progress: %Progress{}, waiting: nil, error: nil}}
+  end
+
+  @impl true
+  def handle_cast(event, state) do
+    progress =
+      case event do
+        {:registered, module, runs, async?} ->
+          Progress.registered(state.progress, module, runs, async?)
+
+        {:started, module, at} ->
+          Progress.started(state.progress, module, at)
+
+        {:finished, module, at, failed?} ->
+          Progress.finished(state.progress, module, at, failed?)
+
+        {:loaded, unit, files} ->
+          Progress.loaded(state.progress, unit, files)
+      end
+
+    batches = for {:batch, _} = unit <- Progress.finished_units(progress), do: unit
+    {:noreply, %{state | progress: progress} |> settle(batches) |> answer_waiting()}
+  end
+
+  @impl true
+  def handle_call(:await_demand, from, state) do
+    {:noreply, answer_waiting(%{state | waiting: from})}
+  end
+
+  # The formatter has stopped by now, so all its events have been handled.
+  def handle_call(:finish, _from, state) do
+    state = settle(state, Progress.ended_units(state.progress))
+
+    reply =
+      cond do
+        state.error -> {:error, state.error}
+        state.progress.units != %{} -> {:error, {:unfinished, Map.keys(state.progress.units)}}
+        true -> :ok
+      end
+
+    {:reply, reply, state}
+  end
+
+  defp answer_waiting(%{waiting: nil} = state), do: state
+
+  defp answer_waiting(state) do
+    cond do
+      state.error -> reply_waiting(state, {:error, state.error})
+      Progress.unstarted(state.progress) < @max_unstarted -> reply_waiting(state, :ok)
+      true -> state
+    end
+  end
+
+  defp reply_waiting(state, reply) do
+    GenServer.reply(state.waiting, reply)
+    %{state | waiting: nil}
+  end
+
+  defp settle(state, units), do: Enum.reduce(units, state, &settle_unit/2)
+
+  defp settle_unit(_unit, %{error: error} = state) when error != nil, do: state
+
+  defp settle_unit(unit, state) do
+    {outcomes, progress} = Progress.pop(state.progress, unit)
+    state = %{state | progress: progress}
+
+    case mark_done(state, unit, outcomes) do
+      :ok -> state
+      {:error, reason} -> %{state | error: reason}
+    end
+  end
+
+  defp mark_done(%{store: store, config: config}, unit, outcomes) do
+    result = if Enum.all?(outcomes, & &1.passed?), do: :passed, else: :failed
+
+    case Store.done(store, config.run_key, unit, config.lane, result) do
+      {:ok, :applied} -> write_history(store, config, outcomes)
+      {:ok, :refused} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp write_history(store, %{suite: suite, branch: branch, trusted?: trusted?}, outcomes) do
+    {passed, failed} = Enum.split_with(outcomes, & &1.passed?)
+    scope = if trusted?, do: :trusted, else: {:branch, branch}
+    durations = for %{ms: ms, path: path} when ms != nil <- passed, do: {path, ms}
+    kinds = for %{kind: kind, path: path} when kind != nil <- outcomes, do: {path, kind}
+
+    with :ok <- Store.record_durations(store, suite, scope, durations),
+         :ok <- Store.record_kinds(store, suite, kinds) do
+      Store.update_failed(store, suite, branch,
+        failed: Enum.map(failed, & &1.path),
+        passed: Enum.map(passed, & &1.path)
+      )
+    end
+  end
+end

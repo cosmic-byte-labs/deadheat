@@ -289,7 +289,8 @@ without contacting the store and says that nothing was verified.
 
 Patterns and `--files-from` together are an error. The store URL starts
 with `redis://` or `valkey://`; TLS and unix sockets are not supported yet.
-Start, check and the lanes refuse the same URLs. A user name or password
+Start, check and the lanes refuse the same URLs; the tests of both parsers
+read the examples in `test/fixtures/store_urls.txt`. A user name or password
 that is not valid UTF-8 once percent-decoded is refused, and so is a host
 that is a wildcard address, `0.0.0.0` or any spelling of `[::]`: servers
 listen on it, but it names no server.

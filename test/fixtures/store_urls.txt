@@ -1,0 +1,211 @@
+# Store URLs, and what becomes of them. The program and the lanes each have a
+# parser, cli/src/url.rs and lib/deadheat/store/url.ex, and must agree on every
+# line here: the tests of both read this file. The rules are in docs/store.md.
+#
+#   accept | host | port | database | user | password | URL
+#   refuse | URL
+#
+# - Fields are separated by " | ". The URL comes last and runs to the end of
+#   the line, whatever it holds.
+# - "-" stands for no user or no password. A user without a password is still
+#   listed, but nobody logs in with it: the lanes leave it out.
+# - An IPv6 host is written in its shortest form.
+# - \xHH stands for the ASCII character with that hexadecimal code, for white
+#   space, control characters and the backslash itself.
+# - Empty lines and lines that start with "#" are skipped.
+#
+# Why a URL is refused is not written here, as the two sides may find different
+# faults first. Every password is made up.
+
+# == Scheme ==
+accept | cache | 6379 | 0 | - | - | redis://cache
+accept | cache | 6379 | 0 | - | - | valkey://cache
+accept | cache | 6379 | 0 | - | - | REDIS://cache
+# No TLS yet.
+refuse | rediss://h
+refuse | valkeys://h
+# No unix sockets, which the client library of the program would take.
+refuse | unix:///run/fake.sock
+refuse | redis+unix:///run/fake.sock
+refuse | valkey+unix:///run/fake.sock
+# Something else, or nothing.
+refuse | http://h
+refuse | redis+tls://h
+refuse | 1redis://h
+refuse | ://h
+refuse | cache
+refuse | cache:6379
+# Not followed by "://".
+refuse | redis:cache
+refuse | redis:/cache
+refuse | redis//cache
+
+# == Host ==
+# The case is kept.
+accept | Cache | 6379 | 0 | - | - | redis://Cache
+accept | my_store | 6379 | 0 | - | - | redis://my_store
+accept | a-1.example.com. | 6379 | 0 | - | - | redis://a-1.example.com.
+accept | 192.0.2.1 | 6379 | 0 | - | - | redis://192.0.2.1
+# Every character that needs no encoding.
+accept | h-._~!$&'()*+,;= | 6379 | 0 | - | - | redis://h-._~!$&'()*+,;=
+# Escapes are not decoded.
+accept | %68 | 6379 | 0 | - | - | redis://%68
+accept | h%zz | 6379 | 0 | - | - | redis://h%zz
+# Missing.
+refuse | redis://
+refuse | redis:///2
+refuse | redis://:6379
+refuse | redis://:fake@
+refuse | redis://?a
+# Characters that no host has.
+refuse | redis://hé
+refuse | redis://h{x}
+refuse | redis://h]
+refuse | redis://h\x5C2
+# A wildcard address, but only in this spelling: the others are names.
+refuse | redis://0.0.0.0
+accept | 0 | 6379 | 0 | - | - | redis://0
+accept | 00.0.0.0 | 6379 | 0 | - | - | redis://00.0.0.0
+
+# == IPv6 host ==
+accept | ::1 | 6379 | 0 | - | - | redis://[::1]
+accept | ::1 | 1 | 2 | me | fake | redis://me:fake@[::1]:1/2
+accept | ::1 | 6379 | 0 | - | - | redis://[::1]:
+accept | ::1 | 6379 | 0 | - | - | redis://[0:0::0001]
+accept | 2001:db8::a | 6379 | 0 | - | - | redis://[2001:DB8::A]
+accept | 1:2:3:4:5:6:7:8 | 6379 | 0 | - | - | redis://[1:2:3:4:5:6:7:8]
+accept | ::ffff:192.0.2.1 | 6379 | 0 | - | - | redis://[::ffff:192.0.2.1]
+# The wildcard address, in any spelling.
+refuse | redis://[::]
+refuse | redis://[0:0::0]
+refuse | redis://[0:0:0:0:0:0:0:0]
+refuse | redis://[::0.0.0.0]
+# Not an address.
+refuse | redis://[]
+refuse | redis://[192.0.2.1]
+refuse | redis://[1:2:3:4:5:6:7]
+refuse | redis://[1:2:3:4:5:6:7:8:9]
+refuse | redis://[1::2::3]
+refuse | redis://[12345::]
+refuse | redis://[::192.0.2.01]
+# No zones.
+refuse | redis://[fe80::1%eth0]
+refuse | redis://[fe80::1%25eth0]
+# Brackets missing, or something next to them.
+refuse | redis://::1
+refuse | redis://[::1
+refuse | redis://::1]
+refuse | redis://[::1]2
+refuse | redis://h[::1]
+
+# == Port ==
+accept | h | 1 | 0 | - | - | redis://h:1
+accept | h | 65535 | 0 | - | - | redis://h:65535
+accept | h | 6379 | 0 | - | - | redis://h:
+accept | h | 6379 | 2 | - | - | redis://h:/2
+# At most five digits, whatever they are.
+accept | h | 6379 | 0 | - | - | redis://h:06379
+refuse | redis://h:006379
+refuse | redis://h:0
+refuse | redis://[::1]:0
+refuse | redis://h:65536
+refuse | redis://h:99999999999999999999
+refuse | redis://h:+1
+refuse | redis://h:1a
+refuse | redis://h:%31
+refuse | redis://h:٣
+refuse | redis://h:1:2
+
+# == Database ==
+accept | h | 6379 | 0 | - | - | redis://h/
+accept | h | 6379 | 0 | - | - | redis://h/0
+accept | h | 1 | 15 | - | - | redis://h:1/15
+accept | h | 6379 | 2 | - | - | redis://h/02
+accept | h | 6379 | 2 | - | - | redis://h/+2
+accept | h | 6379 | 0 | - | - | redis://h/-0
+# The largest signed 64-bit number, and one more.
+accept | h | 6379 | 9223372036854775807 | - | - | redis://h/9223372036854775807
+refuse | redis://h/9223372036854775808
+# More slashes around a number do no harm, but there must be a number.
+accept | h | 6379 | 2 | - | - | redis://h/2/
+accept | h | 6379 | 2 | - | - | redis://h//2//
+refuse | redis://h//
+refuse | redis://h/-1
+refuse | redis://h/a
+refuse | redis://h/2a
+refuse | redis://h/2_0
+refuse | redis://h/2/3
+refuse | redis://h/%32
+refuse | redis://h/٣
+# Dots are not resolved.
+refuse | redis://h/./2
+refuse | redis://h/3/../2
+
+# == User and password ==
+accept | h | 6379 | 0 | me | fake | redis://me:fake@h
+accept | h | 6379 | 0 | - | fake | redis://:fake@h
+accept | h | 6379 | 0 | me | - | redis://me@h
+accept | h | 6379 | 0 | me | - | redis://me:@h
+accept | h | 6379 | 0 | - | - | redis://@h
+accept | h | 6379 | 0 | - | - | redis://:@h
+# The first colon ends the user name.
+accept | h | 6379 | 0 | me | fake:1: | redis://me:fake:1:@h
+accept | h | 6379 | 0 | m:e | fa:ke | redis://m%3Ae:fa%3ake@h
+# Decoded once, and "+" is not a space.
+accept | h | 6379 | 0 | me | f@/?#[]%ke | redis://m%65:f%40%2F%3f%23%5B%5D%25ke@h
+accept | h | 6379 | 0 | - | %41 | redis://:%2541@h
+accept | h | 6379 | 0 | - | fa+ke | redis://:fa+ke@h
+accept | h | 6379 | 0 | é | faké☃ | redis://%C3%A9:fak%c3%a9%E2%98%83@h
+accept | h | 6379 | 0 | \x00 | fa\x20ke\x0A | redis://%00:fa%20ke%0A@h
+accept | h | 6379 | 0 | m-._~!$&'()*+,;= | f-._~!$&'()*+,;= | redis://m-._~!$&'()*+,;=:f-._~!$&'()*+,;=@h
+# A "%" that starts no escape stands for itself.
+accept | h | 6379 | 0 | - | 100% | redis://:100%@h
+accept | h | 6379 | 0 | %zz | fake%4 | redis://%zz:fake%4@h
+# Not UTF-8: a stray byte, half a character, a surrogate, past the last one.
+refuse | redis://:fake%ff@h
+refuse | redis://fake%ff:fake@h
+refuse | redis://fake%ff@h
+refuse | redis://:fake%C3@h
+refuse | redis://:fake%ED%A0%80@h
+refuse | redis://:fake%F4%90%80%80@h
+# Characters that must be encoded.
+refuse | redis://:fa@ke@h
+refuse | redis://:fa/ke@h
+refuse | redis://:fa?ke@h
+refuse | redis://:fa#ke@h
+refuse | redis://:fa[ke@h
+refuse | redis://:faké@h
+refuse | redis://:fa|ke@h
+refuse | redis://:fa\x5Cke@h
+# These would be a host and a port, were it not for the "@" further on.
+refuse | redis://fake:12/ke@h
+refuse | redis://fake:12?ke@h
+refuse | redis://fake:12#ke@h
+
+# == Query and fragment ==
+# Nothing in them counts, not even what the client library of the program reads.
+accept | h | 6379 | 2 | - | - | redis://h/2?protocol=resp3#insecure
+accept | h | 6379 | 0 | - | - | redis://h?protocol=9
+accept | h | 6379 | 0 | - | - | redis://h?db=2&user=me&pass=fake
+accept | h | 6379 | 0 | - | - | redis://h#/2
+accept | h | 1 | 0 | - | - | redis://h:1/?a/b:c?d%zz#e/f:g?h%
+accept | h | 6379 | 0 | - | - | redis://h?#
+# They must be well formed all the same.
+refuse | redis://h?a#b#c
+refuse | redis://h?[a]
+refuse | redis://h#"
+
+# == White space ==
+# Settings are trimmed before the parsers see them; these do not trim.
+refuse | \x20redis://h
+refuse | redis://h\x20
+refuse | redis://h\x0A
+# The parser of the client library drops tabs and line breaks.
+refuse | red\x09is://h
+refuse | redis://h\x09x
+refuse | redis://:fa\x0Ake@h
+refuse | redis://:fa ke@h
+refuse | redis://h: 1
+refuse | redis://h/2\x0A
+refuse | redis://h?a b
+refuse | redis://h#a\x00

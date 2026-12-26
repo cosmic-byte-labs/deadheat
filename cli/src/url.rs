@@ -96,7 +96,89 @@ mod tests {
 
     use super::*;
 
-    /// Keep in step with `test/deadheat/store/url_test.exs`.
+    const VECTORS: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../test/fixtures/store_urls.txt"
+    ));
+
+    /// The lanes' parser is held to the same file, by
+    /// `test/deadheat/store/url_test.exs`.
+    #[test]
+    fn agrees_with_the_shared_vectors() {
+        let vectors = VECTORS.lines().zip(1..);
+        let vectors = vectors.filter(|(line, _)| !line.is_empty() && !line.starts_with('#'));
+        let results: Vec<_> = vectors
+            .map(|(line, number)| check(line).map_err(|e| format!("line {number}: {line}\n  {e}")))
+            .collect();
+        assert!(!results.is_empty(), "store_urls.txt has no vectors");
+        let failures: Vec<_> = results.into_iter().filter_map(Result::err).collect();
+        assert!(
+            failures.is_empty(),
+            "store_urls.txt:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    /// Checks one line of the file, whose header explains the format.
+    fn check(line: &str) -> Result<(), String> {
+        let malformed = || "the line is malformed".to_string();
+        let (kind, rest) = line.split_once(" | ").ok_or_else(malformed)?;
+        let count = match kind {
+            "accept" => 6,
+            "refuse" => 1,
+            _ => return Err(malformed()),
+        };
+        let fields: Option<Vec<_>> = rest.splitn(count, " | ").map(unescape).collect();
+        let fields = fields.ok_or_else(malformed)?;
+        if fields.len() != count || fields.contains(&String::new()) || line != line.trim() {
+            return Err(malformed());
+        }
+
+        let result = connection_info(&fields[count - 1]);
+        let [host, port, database, user, password, _] = &fields[..] else {
+            return match result {
+                Ok(info) => Err(format!("accepted, as {:?}", info.addr())),
+                Err(_) => Ok(()),
+            };
+        };
+        let port = port.parse().map_err(|_| malformed())?;
+        let database: i64 = database.parse().map_err(|_| malformed())?;
+        let login = [user, password].map(|text| Some(text.as_str()).filter(|text| *text != "-"));
+
+        let info = result.map_err(|message| format!("refused: {message}"))?;
+        let settings = info.redis_settings();
+        let actual = (
+            info.addr(),
+            settings.db(),
+            [settings.username(), settings.password()],
+        );
+        let address = ConnectionAddr::Tcp(host.clone(), port);
+        let expected = (&address, database, login);
+        if actual == expected {
+            Ok(())
+        } else {
+            Err(format!("expected {expected:?}\n  but got  {actual:?}"))
+        }
+    }
+
+    /// Reads each `\xHH` as the ASCII character with that code.
+    fn unescape(text: &str) -> Option<String> {
+        let mut parts = text.split('\\');
+        let mut result = parts.next()?.to_string();
+        for part in parts {
+            let (code, rest) = part.strip_prefix('x')?.split_at_checked(2)?;
+            let digits = code.bytes().all(|b| b.is_ascii_hexdigit());
+            let code = u8::from_str_radix(code, 16).ok()?;
+            if !digits || !code.is_ascii() {
+                return None;
+            }
+            result.push(char::from(code));
+            result.push_str(rest);
+        }
+        Some(result)
+    }
+
+    /// The shared vectors say what the lanes read. This also checks the protocol.
     #[test]
     fn reads_what_the_lanes_read() {
         type Login<'a> = (Option<&'a str>, Option<&'a str>);

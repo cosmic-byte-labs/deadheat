@@ -282,18 +282,21 @@ A store that cannot be reached gives `mode=static` and exit status 0:
 no connection, or no answer. Start gives up 10 seconds after it began to
 talk to the store, whatever the store does. A store that answers but
 refuses (a wrong password, a read-only server, a key of the wrong type) is
-a mistake in the setup, not an outage: start fails. A store that answers
-that it is busy for now (`LOADING`, `BUSY`, `TRYAGAIN`, `MASTERDOWN`,
-`CLUSTERDOWN`) counts as unreachable. `check` in mode `static` exits 0
-without contacting the store and says that nothing was verified.
+a mistake in the setup, not an outage: start fails. So is a TLS connection
+that fails for any reason but a lost connection or silence; see "TLS"
+below. A store that answers that it is busy for now (`LOADING`, `BUSY`,
+`TRYAGAIN`, `MASTERDOWN`, `CLUSTERDOWN`) counts as unreachable. `check` in
+mode `static` exits 0 without contacting the store and says that nothing
+was verified.
 
 Patterns and `--files-from` together are an error. The store URL starts
-with `redis://` or `valkey://`; TLS and unix sockets are not supported yet.
-Start, check and the lanes refuse the same URLs; the tests of both parsers
-read the examples in `test/fixtures/store_urls.txt`. A user name or password
-that is not valid UTF-8 once percent-decoded is refused, and so is a host
-that is a wildcard address, `0.0.0.0` or any spelling of `[::]`: servers
-listen on it, but it names no server.
+with `redis://` or `valkey://`, or for TLS with `rediss://` or `valkeys://`;
+unix sockets are not supported yet. The port is 6379 unless the URL names
+one, with TLS too. Start, check and the lanes refuse the same URLs; the
+tests of both parsers read the examples in `test/fixtures/store_urls.txt`.
+A user name or password that is not valid UTF-8 once percent-decoded is
+refused, and so is a host that is a wildcard address, `0.0.0.0` or any
+spelling of `[::]`: servers listen on it, but it names no server.
 
 In a file list, paths are separated by newlines, or by NUL when the list
 contains one (`git ls-files -z`). Each is trimmed of surrounding white
@@ -323,3 +326,37 @@ branch happens to be called `main` writes branch durations.
 Two jobs in one workflow that run different projects, or one project on
 different versions, must each have their own suite name. With the same
 suite and run ID they would share one plan.
+
+### TLS
+
+With `rediss://` or `valkeys://`, start, check and the lanes speak TLS 1.2 or
+1.3 and send no command, the login included, before the server has proved who it
+is. Its certificate must come from an authority that the operating system
+trusts, and must be valid for the host as the URL spells it: a name, or an IP
+address that the certificate lists as an address. The address that a name
+resolves to does not matter.
+
+Nothing turns these checks off. Parameters in the URL, such as
+`?insecure=true` or `#insecure`, have no effect. Not supported are:
+
+- a store with a self-signed certificate, or one from an authority that the
+  operating system does not trust. There is no setting for a certificate
+  file. (The program, but not the lanes, follows OpenSSL's `SSL_CERT_FILE` and
+  `SSL_CERT_DIR` where they are set.)
+- client certificates. The store must not ask for one (`tls-auth-clients no`
+  in Valkey and Redis).
+
+What a failed connection means for `start`:
+
+| What happened | `start` |
+| --- | --- |
+| The certificate is not trusted, has expired or is for another host | fails |
+| The server refuses the handshake, or answers without TLS | fails |
+| The certificates that this machine trusts cannot be read | fails |
+| No connection, one closed without an answer, or silence for 5 seconds | `mode=static` |
+
+The last row holds for two mistakes as well, because they cannot be told from
+an outage: a server with TLS closes the connection of a `redis://` URL, and
+Redis and Valkey without TLS keep silent towards a `rediss://` URL, as they
+wait for the rest of a command. The message then says which scheme to check.
+In mode `pull`, `check` and the lanes fail in every case.

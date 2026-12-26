@@ -1,6 +1,7 @@
 //! Drives the built program. Tests that need a store use the one named by
-//! `DEADHEAT_TEST_REDIS_URL` and are skipped without it. Each uses suite names
-//! of its own and removes its keys.
+//! `DEADHEAT_TEST_REDIS_URL`, or for TLS that of `DEADHEAT_TEST_TLS_URL`, which
+//! `test/support/tls_store.sh` starts, and are skipped without it. Each uses suite
+//! names of its own and removes its keys.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -16,6 +17,8 @@ use redis::Commands;
 struct Project {
     root: PathBuf,
     suite: String,
+    /// The only authority that the program trusts, instead of the machine's.
+    authority: Option<PathBuf>,
 }
 
 impl Project {
@@ -29,13 +32,24 @@ impl Project {
             std::fs::write(path, "").unwrap();
         }
         std::fs::create_dir_all(&root).unwrap();
-        Project { root, suite }
+        Project {
+            root,
+            suite,
+            authority: None,
+        }
+    }
+
+    fn trust(&mut self, tls: &TestTls) {
+        self.authority = Some(tls.authority.clone());
     }
 
     /// The program, in the project directory, without this machine's settings.
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_deadheat"));
         command.args(args).current_dir(&self.root).env_clear();
+        if let Some(file) = &self.authority {
+            command.env("SSL_CERT_FILE", file);
+        }
         command
     }
 
@@ -69,6 +83,38 @@ impl Drop for Project {
     }
 }
 
+/// A setting of the tests. Says that the test is skipped when it is missing.
+fn setting(name: &str, project: &Project) -> Option<String> {
+    let value = std::env::var(name).ok();
+    if value.is_none() {
+        // Written directly, because the test harness hides eprintln!.
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED, {name} is not set: {}",
+            project.suite
+        );
+    }
+    value
+}
+
+/// The store of `test/support/tls_store.sh`, on this port of 127.0.0.1. Its
+/// certificate is valid for `localhost`, `127.0.0.1` and `::1`.
+struct TestTls {
+    port: u16,
+    authority: PathBuf,
+}
+
+impl TestTls {
+    fn from_env(project: &Project) -> Option<TestTls> {
+        let url = setting("DEADHEAT_TEST_TLS_URL", project)?;
+        let port = url.strip_prefix("rediss://localhost:").unwrap();
+        Some(TestTls {
+            port: port.parse().unwrap(),
+            authority: setting("DEADHEAT_TEST_TLS_CA", project)?.into(),
+        })
+    }
+}
+
 /// A connection that removes the project's keys at the end of the test.
 struct TestStore {
     url: String,
@@ -78,21 +124,29 @@ struct TestStore {
 
 impl TestStore {
     fn open(project: &Project) -> Option<TestStore> {
-        let Ok(url) = std::env::var("DEADHEAT_TEST_REDIS_URL") else {
-            // Written directly, because the test harness hides eprintln!.
-            let _ = writeln!(
-                std::io::stderr(),
-                "SKIPPED, DEADHEAT_TEST_REDIS_URL is not set: {}",
-                project.suite
-            );
-            return None;
-        };
+        let url = setting("DEADHEAT_TEST_REDIS_URL", project)?;
         let client = redis::Client::open(url.as_str()).unwrap();
         Some(TestStore {
             connection: client.get_connection().unwrap(),
             url,
             suite: project.suite.clone(),
         })
+    }
+
+    fn open_tls(project: &Project) -> Option<(TestStore, TestTls)> {
+        let tls = TestTls::from_env(project)?;
+        let certificates = redis::TlsCertificates {
+            client_tls: None,
+            root_cert: Some(std::fs::read(&tls.authority).unwrap()),
+        };
+        let url = format!("rediss://localhost:{}", tls.port);
+        let client = redis::Client::build_with_tls(url.as_str(), certificates).unwrap();
+        let store = TestStore {
+            connection: client.get_connection().unwrap(),
+            url,
+            suite: project.suite.clone(),
+        };
+        Some((store, tls))
     }
 
     fn suite_key(&self, name: &str) -> String {
@@ -794,7 +848,8 @@ fn a_store_url_that_the_lanes_refuse_is_a_usage_error() {
         ("secret:6379", "must start with redis://"),
         ("http://:secret@store", "must start with redis://"),
         ("unix:///run/secret.sock", "cannot use a unix socket"),
-        ("rediss://:secret@store", "no TLS support"),
+        ("redis+tls://:secret@store", "must start with redis://"),
+        ("rediss://:sec#ret@store", "must be percent-encoded"),
         ("redis://:secret@store/x", "the database must be a number"),
         ("redis://:sec#ret@store", "must be percent-encoded"),
     ] {
@@ -812,7 +867,7 @@ fn a_store_url_that_the_lanes_refuse_is_a_usage_error() {
 #[test]
 fn usage_errors_exit_with_2() {
     let project = Project::new("usage", &["test/a_test.exs"]);
-    let store_urls = ["http://store", "rediss://store"];
+    let store_urls = ["http://store", "rediss://store/x"];
     for output in store_urls
         .map(|url| project.start(url, &[]))
         .into_iter()
@@ -822,5 +877,157 @@ fn usage_errors_exit_with_2() {
         assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
         assert_eq!(stdout(&output), "");
         assert!(stderr(&output).contains("usage: deadheat start"));
+    }
+}
+
+/// Another address for a server on this machine, which is on `port` of 127.0.0.1.
+/// Forwards connections until the program ends.
+fn forward(address: &str, port: u16) -> std::io::Result<u16> {
+    let listener = TcpListener::bind((address, 0))?;
+    let new_port = listener.local_addr()?.port();
+    thread::spawn(move || {
+        for client in listener.incoming() {
+            let client = client.unwrap();
+            let server = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            for (mut from, mut to) in [
+                (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                (server, client),
+            ] {
+                thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        }
+    });
+    Ok(new_port)
+}
+
+#[test]
+fn start_and_check_work_over_tls() {
+    let mut project = Project::new("tls", &["test/a_test.exs"]);
+    let Some((mut store, tls)) = TestStore::open_tls(&project) else {
+        return;
+    };
+    project.trust(&tls);
+    let port = tls.port;
+    let mut urls = vec![
+        store.url.clone(),
+        format!("VALKEYS://LOCALHOST:{port}"),
+        format!("rediss://127.0.0.1:{port}/0"),
+    ];
+    // Not every machine has IPv6.
+    if let Ok(port) = forward("::1", port) {
+        urls.push(format!("rediss://[::1]:{port}"));
+    }
+    for url in &urls {
+        let output = project.start(url, &[]);
+        assert!(output.status.success(), "{url}: {}", stderr(&output));
+        assert_eq!(stdout(&output), project.outputs("pull"), "{url}");
+    }
+    assert_eq!(store.plan().len(), 1);
+    assert_eq!(project.check(&store.url).status.code(), Some(1));
+
+    let done = [("b0", "passed"), ("s1", "passed"), ("s2", "passed")];
+    let done_key = store.run_key("done");
+    let _: () = store.connection.hset_multiple(&done_key, &done).unwrap();
+    for url in &urls {
+        let output = project.check(url);
+        assert_eq!(output.status.code(), Some(0), "{url}: {}", stderr(&output));
+    }
+}
+
+#[test]
+fn a_tls_store_that_cannot_prove_who_it_is_makes_start_fail() {
+    let mut project = Project::new("tls-proof", &["test/a_test.exs"]);
+    let Some(tls) = TestTls::from_env(&project) else {
+        return;
+    };
+    let fails = |project: &Project, host: &str, port: u16, expected: &str| {
+        let url = format!("rediss://someone:secret@{host}:{port}");
+        for output in [project.start(&url, &[]), project.check(&url)] {
+            let report = stderr(&output);
+            assert_eq!(output.status.code(), Some(1), "{report}");
+            assert_eq!(stdout(&output), "");
+            let expected =
+                format!("cannot make a TLS connection to the store at {host}:{port}: {expected}");
+            assert!(report.contains(&expected), "{report}");
+            assert!(!report.contains("secret"), "{report}");
+        }
+    };
+    let untrusted = "its certificate is not signed by an authority that this machine trusts";
+    fails(&project, "localhost", tls.port, untrusted);
+
+    project.trust(&tls);
+    let other_port = forward("127.0.0.2", tls.port).unwrap();
+    let other_name = "its certificate is not valid for this host name";
+    fails(&project, "127.0.0.2", other_port, other_name);
+}
+
+#[test]
+fn a_login_refused_over_tls_is_not_a_tls_failure() {
+    let mut project = Project::new("tls-login", &["test/a_test.exs"]);
+    let Some(tls) = TestTls::from_env(&project) else {
+        return;
+    };
+    project.trust(&tls);
+    let url = format!("rediss://someone:secret@localhost:{}", tls.port);
+    let output = project.start(&url, &[]);
+    let report = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{report}");
+    assert!(report.contains("WRONGPASS"), "{report}");
+    assert!(!report.contains("TLS"), "{report}");
+    assert!(!report.contains("secret"), "{report}");
+}
+
+#[test]
+fn a_plain_url_for_a_tls_store_is_static_and_says_why() {
+    let project = Project::new("tls-plain", &["test/a_test.exs"]);
+    let Some(tls) = TestTls::from_env(&project) else {
+        return;
+    };
+    let url = format!("redis://:secret@localhost:{}", tls.port);
+    let began = Instant::now();
+    let output = project.start(&url, &[]);
+    let report = stderr(&output);
+    assert!(began.elapsed() < Duration::from_secs(7));
+    assert!(output.status.success(), "{report}");
+    assert_eq!(stdout(&output), project.outputs("static"));
+    assert!(report.contains("its URL starts with rediss://"), "{report}");
+    assert!(!report.contains("secret"), "{report}");
+    assert_eq!(project.check(&url).status.code(), Some(1));
+}
+
+#[test]
+fn a_tls_url_for_a_plain_store_fails_or_is_static_after_5_seconds() {
+    let project = Project::new("plain-tls", &["test/a_test.exs"]);
+    // What answers in plain text was reached, so this is no outage.
+    let address = pretend_store(&["-ERR unknown command\r\n"], Then::Close);
+    let output = project.start(&format!("rediss://:secret@{address}"), &[]);
+    let report = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{report}");
+    assert_eq!(stdout(&output), "");
+    assert!(report.contains("does not speak TLS"), "{report}");
+    assert!(!report.contains("secret"), "{report}");
+
+    // A real store waits for more, which looks like any store that hangs.
+    let mut addresses = vec![pretend_store(&[], Then::Stall)];
+    if let Ok(url) = std::env::var("DEADHEAT_TEST_REDIS_URL") {
+        let address = url.split_once("://").unwrap().1;
+        addresses.push(address.split('/').next().unwrap().to_string());
+    }
+    for address in addresses {
+        let began = Instant::now();
+        let output = project.start(&format!("rediss://:secret@{address}"), &[]);
+        let report = stderr(&output);
+        assert!(began.elapsed() < Duration::from_secs(7));
+        assert!(output.status.success(), "{report}");
+        assert_eq!(stdout(&output), project.outputs("static"));
+        assert!(
+            report.contains("did not answer within 5 seconds"),
+            "{report}"
+        );
+        assert!(report.contains("does it speak TLS?"), "{report}");
+        assert!(!report.contains("secret"), "{report}");
     }
 }

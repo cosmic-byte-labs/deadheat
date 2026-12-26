@@ -1,4 +1,5 @@
-//! The store's URL: `redis://[[user]:password@]host[:port][/database]`.
+//! The store's URL: `redis://[[user]:password@]host[:port][/database]`, or
+//! `rediss://` for a connection with TLS. `valkey://` and `valkeys://` mean the same.
 
 use std::net::Ipv6Addr;
 
@@ -13,14 +14,15 @@ const SPECIAL: &str = "the store URL is not valid: special characters in the use
 pub fn connection_info(url: &str) -> Result<redis::ConnectionInfo, String> {
     let (scheme, rest) = url.split_once("://").unwrap_or_default();
     match scheme.to_ascii_lowercase().as_str() {
-        "redis" | "valkey" => {}
-        "rediss" | "valkeys" => {
-            return problem("this build has no TLS support; use a redis:// URL");
-        }
+        "redis" | "valkey" | "rediss" | "valkeys" => {}
         "unix" | "redis+unix" | "valkey+unix" => {
             return problem("the lanes cannot use a unix socket; use a redis:// URL");
         }
-        _ => return problem("the store URL must start with redis://, as in redis://host:6379"),
+        _ => {
+            return problem(
+                "the store URL must start with redis:// or rediss://, as in redis://host:6379",
+            );
+        }
     }
 
     let (rest, fragment) = rest.split_once('#').unwrap_or((rest, ""));
@@ -59,8 +61,8 @@ pub fn connection_info(url: &str) -> Result<redis::ConnectionInfo, String> {
         return problem("the store URL is not valid: the database must be a number");
     }
 
-    // Without what follows the path, where "protocol" means something to the
-    // client library only.
+    // Without what follows the path, where the client library reads "protocol",
+    // and "#insecure" as leave to accept any certificate.
     let url = url.split(['?', '#']).next().unwrap_or_default();
     url.parse().map_err(|error: redis::RedisError| {
         // The library adds its own name for the kind of error.
@@ -124,7 +126,7 @@ mod tests {
         let malformed = || "the line is malformed".to_string();
         let (kind, rest) = line.split_once(" | ").ok_or_else(malformed)?;
         let count = match kind {
-            "accept" => 6,
+            "accept" => 7,
             "refuse" => 1,
             _ => return Err(malformed()),
         };
@@ -135,7 +137,7 @@ mod tests {
         }
 
         let result = connection_info(&fields[count - 1]);
-        let [host, port, database, user, password, _] = &fields[..] else {
+        let [security, host, port, database, user, password, _] = &fields[..] else {
             return match result {
                 Ok(info) => Err(format!("accepted, as {:?}", info.addr())),
                 Err(_) => Ok(()),
@@ -152,12 +154,25 @@ mod tests {
             settings.db(),
             [settings.username(), settings.password()],
         );
-        let address = ConnectionAddr::Tcp(host.clone(), port);
+        let address = match security.as_str() {
+            "plain" => ConnectionAddr::Tcp(host.clone(), port),
+            "tls" => with_tls(host, port),
+            _ => return Err(malformed()),
+        };
         let expected = (&address, database, login);
         if actual == expected {
             Ok(())
         } else {
             Err(format!("expected {expected:?}\n  but got  {actual:?}"))
+        }
+    }
+
+    fn with_tls(host: &str, port: u16) -> ConnectionAddr {
+        ConnectionAddr::TcpTls {
+            host: host.to_string(),
+            port,
+            insecure: false,
+            tls_params: None,
         }
     }
 
@@ -222,8 +237,10 @@ mod tests {
         let (scheme, host) = ("must start with redis://", "the host is missing");
         let (port, database) = ("the port must be", "the database must be a number");
         for (url, expected) in [
-            ("rediss://:secret@h", "no TLS support"),
-            ("valkeys://:secret@h", "no TLS support"),
+            ("rediss://:secret@", host),
+            ("valkeys://:secret@h:secret", port),
+            ("rediss://:se#cret@h", "percent-encoded"),
+            ("redis+tls://:secret@h", scheme),
             ("unix:///run/secret.sock", "cannot use a unix socket"),
             ("redis+unix:///run/secret.sock", "cannot use a unix socket"),
             ("valkey+unix:///run/secret.sock", "cannot use a unix socket"),

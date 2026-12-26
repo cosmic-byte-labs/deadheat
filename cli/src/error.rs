@@ -1,6 +1,10 @@
 use std::fmt;
+use std::io;
+use std::sync::Arc;
 
 use redis::ErrorKind;
+use rustls::pki_types::InvalidDnsNameError;
+use rustls::{AlertDescription, CertificateError};
 
 /// Everything that can go wrong, worded for a person reading a CI log.
 #[derive(Debug)]
@@ -44,6 +48,9 @@ impl From<lexopt::Error> for Error {
 
 impl From<redis::RedisError> for Error {
     fn from(error: redis::RedisError) -> Self {
+        if let Some(reason) = tls_failure(&error) {
+            return Error::Failed(format!("the TLS connection to the store failed: {reason}"));
+        }
         if is_outage(&error) {
             return Error::Store(format!("the connection to the store failed: {error}"));
         }
@@ -64,6 +71,45 @@ impl From<redis::RedisError> for Error {
 pub fn is_outage(error: &redis::RedisError) -> bool {
     // The second is a host name without an address.
     matches!(error.kind(), ErrorKind::Io | ErrorKind::InvalidClientConfig)
+}
+
+/// Why there can be no TLS connection, when that is what the error says. Unlike a
+/// lost connection or silence this is no outage: something was reached that is not
+/// the store in the URL, cannot prove that it is, or refuses this program. It must
+/// be told apart from an outage first, as the client library calls both `Io`.
+pub fn tls_failure(error: &redis::RedisError) -> Option<String> {
+    type Inner = Arc<dyn std::error::Error + Send + Sync>;
+    let inner: &Inner = std::error::Error::source(error)?.downcast_ref()?;
+    let Some(io_error) = inner.downcast_ref::<io::Error>() else {
+        // These come before connecting. Others are answers of the store, such as a
+        // refused login.
+        return if inner.is::<InvalidDnsNameError>() {
+            Some("no certificate can be valid for this host name".to_string())
+        } else if inner.is::<rustls::Error>() || error.kind() == ErrorKind::Io {
+            Some(format!(
+                "the certificates that this machine trusts cannot be read: {inner}"
+            ))
+        } else {
+            None
+        };
+    };
+    // Without a TLS error inside, the network failed.
+    Some(match io_error.get_ref()?.downcast_ref()? {
+        rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer) => {
+            "its certificate is not signed by an authority that this machine trusts".to_string()
+        }
+        rustls::Error::InvalidCertificate(
+            CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
+        ) => "its certificate is not valid for this host name".to_string(),
+        rustls::Error::InvalidCertificate(reason) => {
+            format!("its certificate is refused: {reason}")
+        }
+        rustls::Error::AlertReceived(AlertDescription::CertificateRequired) => {
+            "it asks for a client certificate, which is not supported".to_string()
+        }
+        rustls::Error::InvalidMessage(_) => "what listens there does not speak TLS".to_string(),
+        other => other.to_string(),
+    })
 }
 
 /// Whether the store said that it cannot serve anyone for now.

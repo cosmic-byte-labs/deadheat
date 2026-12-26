@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use redis::Commands;
 
-use crate::error::{Error, is_outage};
+use crate::error::{Error, is_outage, tls_failure};
 use crate::planner::{File, Kind, Plan};
 use crate::url;
 
@@ -83,13 +83,22 @@ pub fn with_store<T: Send + 'static>(
     let info = url::connection_info(url).map_err(Error::Usage)?;
     let client = redis::Client::open(info).map_err(|e| Error::Usage(e.to_string()))?;
     let address = match client.get_connection_info().addr() {
-        redis::ConnectionAddr::Tcp(host, port) if host.contains(':') => format!("[{host}]:{port}"),
+        redis::ConnectionAddr::Tcp(host, port)
+        | redis::ConnectionAddr::TcpTls { host, port, .. }
+            if host.contains(':') =>
+        {
+            format!("[{host}]:{port}")
+        }
         address => address.to_string(),
     };
-    let silent = |limit: Duration| {
+    let tls = matches!(
+        client.get_connection_info().addr(),
+        redis::ConnectionAddr::TcpTls { .. }
+    );
+    let silent = |limit: Duration, hint: &str| {
         let seconds = limit.as_secs();
         Error::Store(format!(
-            "the store at {address} did not answer within {seconds} seconds"
+            "the store at {address} did not answer within {seconds} seconds{hint}"
         ))
     };
 
@@ -114,17 +123,34 @@ pub fn with_store<T: Send + 'static>(
 
     connection
         .recv_timeout(CONNECT_LIMIT)
-        .map_err(|_| silent(CONNECT_LIMIT))?
+        .map_err(|_| {
+            // Such a store may take the start of TLS for a command without an end.
+            let hint = " (does it speak TLS? If not, its URL starts with redis://)";
+            silent(CONNECT_LIMIT, if tls { hint } else { "" })
+        })?
         .map_err(|e| {
-            if is_outage(&e) {
-                Error::Store(format!("cannot connect to the store at {address}: {e}"))
+            if let Some(reason) = tls_failure(&e) {
+                Error::Failed(format!(
+                    "cannot make a TLS connection to the store at {address}: {reason}\n  \
+                     This is a mistake in the setup, not an outage: check the store's URL and \
+                     certificate, and the certificates that this machine trusts."
+                ))
+            } else if is_outage(&e) {
+                let dropped = e.is_connection_dropped() && !e.is_connection_refusal();
+                let hint = match (dropped, tls) {
+                    (true, false) => " (does it want TLS? Then its URL starts with rediss://)",
+                    _ => "",
+                };
+                Error::Store(format!(
+                    "cannot connect to the store at {address}: {e}{hint}"
+                ))
             } else {
                 e.into()
             }
         })?;
     result
         .recv_timeout(LIMIT.saturating_sub(began.elapsed()))
-        .map_err(|_| silent(LIMIT))?
+        .map_err(|_| silent(LIMIT, ""))?
 }
 
 impl Store {

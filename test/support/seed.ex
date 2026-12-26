@@ -6,15 +6,23 @@ defmodule Deadheat.Test.Seed do
 
   import ExUnit.Callbacks, only: [on_exit: 1, start_supervised!: 1]
 
+  alias Deadheat.Test.TLS
+
   @ttl "604800"
 
   def url, do: System.fetch_env!("DEADHEAT_TEST_REDIS_URL")
 
-  @doc "Connects, and invents a suite whose keys are deleted after the test."
-  def setup_suite(_context) do
+  @doc """
+  Connects, and invents a suite whose keys are deleted after the test.
+
+  With the tag `:tls` it is on the store that speaks TLS.
+  """
+  def setup_suite(context) do
+    url = if context[:tls], do: TLS.url(), else: url()
+    if context[:tls], do: TLS.trust(TLS.authority())
     suite = "test-#{System.os_time()}-#{System.unique_integer([:positive])}"
-    conn = start_supervised!({Redix, url()})
-    on_exit(fn -> delete_suite(suite) end)
+    conn = start_supervised!({Redix, url})
+    on_exit(fn -> delete_suite(url, suite) end)
     %{conn: conn, suite: suite, run_key: "#{suite}:run:1"}
   end
 
@@ -79,8 +87,8 @@ defmodule Deadheat.Test.Seed do
   def set(conn, key), do: conn |> Redix.command!(["SMEMBERS", key]) |> Enum.sort()
 
   # Suite names hold no glob characters, and both key families start with one.
-  defp delete_suite(suite) do
-    {:ok, conn} = Redix.start_link(url())
+  defp delete_suite(url, suite) do
+    {:ok, conn} = Redix.start_link(url)
 
     for pattern <- ["deadheat:{#{suite}}:*", "deadheat:{#{suite}:*"],
         key <- Redix.command!(conn, ["KEYS", pattern]),

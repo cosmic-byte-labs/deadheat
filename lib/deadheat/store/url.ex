@@ -1,12 +1,16 @@
 defmodule Deadheat.Store.URL do
   @moduledoc """
-  Reads the store's URL: `redis://[[user]:password@]host[:port][/database]`.
+  Reads the store's URL: `redis://[[user]:password@]host[:port][/database]`, or
+  `rediss://` for a connection with TLS. `valkey://` and `valkeys://` mean the same.
 
   Accepts what the `deadheat` program accepts, or says what is wrong. No
   message repeats the URL, as it may hold a password.
   """
 
   @max_database 0x7FFF_FFFF_FFFF_FFFF
+
+  @plain ["redis", "valkey"]
+  @tls ["rediss", "valkeys"]
 
   @doc "Returns the options for `Redix.start_link/1` and the address to name in messages."
   @spec parse(String.t()) ::
@@ -22,6 +26,7 @@ defmodule Deadheat.Store.URL do
 
       options =
         [host: uri.host, port: port] ++
+          if(uri.scheme in @tls, do: [ssl: true], else: []) ++
           if(database > 0, do: [database: database], else: []) ++
           login(uri.userinfo) ++
           if(ipv6?, do: [socket_opts: [:inet6]], else: [])
@@ -43,16 +48,13 @@ defmodule Deadheat.Store.URL do
     end
   end
 
-  defp check_scheme(scheme) when scheme in ["redis", "valkey"], do: :ok
-
-  defp check_scheme(scheme) when scheme in ["rediss", "valkeys"],
-    do: {:error, "this build has no TLS support; use a redis:// URL"}
+  defp check_scheme(scheme) when scheme in @plain or scheme in @tls, do: :ok
 
   defp check_scheme(scheme) when scheme in ["unix", "redis+unix", "valkey+unix"],
     do: {:error, "the lanes cannot use a unix socket; use a redis:// URL"}
 
   defp check_scheme(_),
-    do: {:error, "the store URL must start with redis://, as in redis://host:6379"}
+    do: {:error, "the store URL must start with redis:// or rediss://, as in redis://host:6379"}
 
   defp check_host(%{host: host}) when host in [nil, ""],
     do: {:error, "the store URL is not valid: the host is missing"}

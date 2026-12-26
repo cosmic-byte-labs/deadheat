@@ -67,6 +67,11 @@ jobs:
       - name: Static checks
         run: mix quality
 
+      - name: Start a store that speaks TLS
+        run: test/support/tls_store.sh start >> "$GITHUB_ENV"
+        env:
+          DEADHEAT_TEST_ENGINE: docker
+
       - name: Tests
         run: mix test
         env:
@@ -111,6 +116,11 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Start a store that speaks TLS
+        run: ../test/support/tls_store.sh start >> "$GITHUB_ENV"
+        env:
+          DEADHEAT_TEST_ENGINE: docker
 
       - name: Tests
         run: cargo test --locked

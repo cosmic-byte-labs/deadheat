@@ -33,7 +33,11 @@ defmodule Deadheat.Store.URLTest do
           # Without a password there is no login.
           {"redis://me@h", [host: "h", port: 6379], "h:6379"},
           {"redis://me:@h", [host: "h", port: 6379], "h:6379"},
-          {"redis://[::1]:1", [host: "::1", port: 1, socket_opts: [:inet6]], "[::1]:1"}
+          {"redis://[::1]:1", [host: "::1", port: 1, socket_opts: [:inet6]], "[::1]:1"},
+          {"rediss://:pw@h/2", [host: "h", port: 6379, ssl: true, database: 2, password: "pw"],
+           "h:6379"},
+          {"valkeys://[::1]", [host: "::1", port: 6379, ssl: true, socket_opts: [:inet6]],
+           "[::1]:6379"}
         ] do
       assert URL.parse(url) == {:ok, expected, address}
     end
@@ -41,8 +45,10 @@ defmodule Deadheat.Store.URLTest do
 
   test "says what is wrong without repeating the URL" do
     for {url, message} <- [
-          {"rediss://:secret@h", "no TLS support"},
-          {"valkeys://:secret@h", "no TLS support"},
+          {"rediss://:secret@", "the host is missing"},
+          {"valkeys://:secret@h:70000", "the port must be"},
+          {"rediss://:se#cret@h", "percent-encoded"},
+          {"redis+tls://:secret@h", "must start with redis://"},
           {"unix:///run/secret.sock", "cannot use a unix socket"},
           {"http://:secret@h", "must start with redis://"},
           {"secret", "must start with redis://"},
@@ -109,7 +115,7 @@ defmodule Deadheat.Store.URLTest do
     end
   end
 
-  defp fields("accept | " <> rest), do: {:ok, String.split(rest, " | ", parts: 6)}
+  defp fields("accept | " <> rest), do: {:ok, String.split(rest, " | ", parts: 7)}
   defp fields("refuse | " <> url), do: {:ok, [url]}
   defp fields(_), do: :error
 
@@ -119,11 +125,13 @@ defmodule Deadheat.Store.URLTest do
 
   defp expected([url]), do: {:ok, :refused, url}
 
-  defp expected([host, port, database, user, password, url]) do
-    with {port, ""} <- Integer.parse(port),
+  defp expected([security, host, port, database, user, password, url]) do
+    with true <- security in ["plain", "tls"],
+         {port, ""} <- Integer.parse(port),
          {database, ""} <- Integer.parse(database) do
       options =
         [host: host, port: port] ++
+          if(security == "tls", do: [ssl: true], else: []) ++
           if(database == 0, do: [], else: [database: database]) ++
           if(password == "-", do: [], else: [password: password]) ++
           if("-" in [user, password], do: [], else: [username: user]) ++

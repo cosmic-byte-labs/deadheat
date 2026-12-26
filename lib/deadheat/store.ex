@@ -7,6 +7,7 @@ defmodule Deadheat.Store do
   """
 
   alias Deadheat.Store.CrashReports
+  alias Deadheat.Store.TLS
   alias Deadheat.Store.URL
 
   @layout "1"
@@ -146,6 +147,13 @@ defmodule Deadheat.Store do
   # A connection that fails takes the process linked to it down, so exits are
   # trapped until it is unlinked. Later failures are errors of the next command.
   defp start_redix(options, address) do
+    case TLS.secure(options) do
+      {:ok, options} -> start_trapping(options, address)
+      {:error, reason} -> {:error, {:no_connection, address, reason}}
+    end
+  end
+
+  defp start_trapping(options, address) do
     trapping? = Process.flag(:trap_exit, true)
 
     try do
@@ -289,8 +297,20 @@ defmodule Deadheat.Store do
   def format_error({:no_connection, address, %{reason: :timeout}}),
     do: "the store at #{address} did not answer in #{div(@timeout, 1000)} seconds"
 
-  def format_error({:no_connection, address, error}) when is_exception(error),
-    do: "cannot connect to the store at #{address}: #{Exception.message(error)}"
+  def format_error({:no_connection, address, %{reason: :closed}}) do
+    "the store at #{address} closed the connection without an answer: check whether its URL " <>
+      "must start with rediss://, for TLS, or with redis://"
+  end
+
+  def format_error({:no_connection, address, {:no_trusted_certificates, _} = reason}),
+    do: no_tls(address, TLS.describe(reason))
+
+  def format_error({:no_connection, address, error}) when is_exception(error) do
+    case TLS.describe(Map.get(error, :reason)) do
+      nil -> "cannot connect to the store at #{address}: #{Exception.message(error)}"
+      reason -> no_tls(address, reason)
+    end
+  end
 
   # The connection process crashed on what it read.
   def format_error({:no_connection, address, _crash}),
@@ -324,6 +344,9 @@ defmodule Deadheat.Store do
 
   def format_error({:malformed, what}), do: "the store holds a malformed #{what}"
   def format_error(error) when is_exception(error), do: "store: " <> Exception.message(error)
+
+  defp no_tls(address, reason),
+    do: "cannot make a TLS connection to the store at #{address}: #{reason}"
 
   # Keys
 

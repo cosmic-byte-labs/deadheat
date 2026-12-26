@@ -6,28 +6,41 @@ defmodule Deadheat.Test.FakeStore do
 
   Each reply answers one request. A connection is closed after its last reply;
   `:close` closes it with the request unanswered. A function is given the request
-  and returns the reply. Returns the port, which is open on `ip` only.
+  and returns the reply. `{tls, replies}` speaks TLS, with these server options,
+  and ends the connection when the handshake fails. Returns the port, which is
+  open on `ip` only.
   """
   def start(connections, ip \\ {127, 0, 0, 1}) do
     {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: ip])
     {:ok, port} = :inet.port(listener)
 
     ExUnit.Callbacks.start_supervised!(
-      {Task, fn -> Enum.each(connections, &serve(listener, &1)) end}
+      {Task, fn -> Enum.each(connections, &accept(listener, &1)) end}
     )
 
     port
   end
 
-  defp serve(listener, replies) do
+  defp accept(listener, connection) do
     {:ok, socket} = :gen_tcp.accept(listener)
 
+    case connection do
+      {tls, replies} ->
+        with {:ok, socket} <- :ssl.handshake(socket, [log_level: :none] ++ tls, 5_000),
+             do: serve(:ssl, socket, replies)
+
+      replies ->
+        serve(:gen_tcp, socket, replies)
+    end
+  end
+
+  defp serve(transport, socket, replies) do
     for reply <- replies do
-      {:ok, request} = :gen_tcp.recv(socket, 0)
+      {:ok, request} = transport.recv(socket, 0)
       reply = if is_function(reply), do: reply.(request), else: reply
-      if reply != :close, do: :ok = :gen_tcp.send(socket, reply)
+      if reply != :close, do: :ok = transport.send(socket, reply)
     end
 
-    :gen_tcp.close(socket)
+    transport.close(socket)
   end
 end

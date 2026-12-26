@@ -9,6 +9,7 @@ defmodule Deadheat.LanesTest do
   import Deadheat.Test.Seed, only: [setup_suite: 1, hash: 2, holders: 2, set: 2, key: 2]
 
   alias Deadheat.Test.Seed
+  alias Deadheat.Test.TLS
 
   @moduletag :integration
   @moduletag :tmp_dir
@@ -145,6 +146,21 @@ defmodule Deadheat.LanesTest do
 
       assert Redix.command!(conn, ["TTL", durations]) > 1_209_000
       assert Redix.command!(conn, ["TTL", failed]) > 1_209_000
+    end
+
+    @tag :tls
+    test "lanes work with a store that speaks TLS", context do
+      %{conn: conn, run_key: run_key} = context
+      Seed.run(conn, run_key, batches: @batches, shares: [[@sync], [@grouped]])
+
+      env = %{"DEADHEAT_BRANCH" => "main", "DEADHEAT_REDIS_URL" => TLS.url()}
+      env = Map.merge(env, TLS.trust_env(TLS.authority()))
+      lanes = run_lanes(context, 2, env)
+
+      for {output, status} <- lanes, do: assert(status == 0, output)
+      assert conn |> hash(key(run_key, "done")) |> Map.values() |> Enum.uniq() == ["passed"]
+      assert map_size(hash(conn, key(run_key, "done"))) == 7
+      assert_every_file_ran_once(context)
     end
 
     test "the trusted branch writes the suite's durations", context do

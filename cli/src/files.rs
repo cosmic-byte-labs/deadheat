@@ -220,6 +220,26 @@ mod tests {
         }
     }
 
+    /// Elixir 1.20.5 finds the same 82 files on Linux.
+    #[test]
+    fn a_symlink_cycle_is_followed_as_far_as_the_system_does() {
+        let project = Directory::new("cycle", &[b"test/a_test.exs", b"test/d/b_test.exs"]);
+        std::os::unix::fs::symlink("..", project.0.join("test/d/up")).unwrap();
+        let mut expected = Vec::new();
+        for name in ["a_test.exs", "d/b_test.exs"] {
+            let paths = (0..).map(|times| format!("test/{}{name}", "d/up/".repeat(times)));
+            expected.extend(paths.take_while(|path| project.0.join(path).is_file()));
+        }
+        expected.sort();
+        assert!(expected.len() > 2);
+        assert_eq!(project.matching("test/**/*_test.exs"), expected);
+
+        // With a second way back the paths double at every link.
+        std::os::unix::fs::symlink("..", project.0.join("test/d/up2")).unwrap();
+        let error = project.error("test/**/*_test.exs");
+        assert!(error.contains("symbolic links"), "{error}");
+    }
+
     #[test]
     fn a_name_that_is_not_utf_8_matters_only_when_it_matches() {
         let project = Directory::new(

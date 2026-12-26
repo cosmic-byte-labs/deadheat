@@ -148,6 +148,9 @@ const CONNECTED: &str = "+OK\r\n+OK\r\n";
 /// The answer to the question for the history of one file.
 const NO_HISTORY: &str = "*1\r\n$-1\r\n*1\r\n$-1\r\n*1\r\n$-1\r\n*0\r\n";
 
+/// The answer to EXEC after a command that was refused.
+const PREVIOUS_ERRORS: &str = "-EXECABORT Transaction discarded because of previous errors.\r\n";
+
 /// The answers to MULTI, to the 8 commands that write the plan and to EXEC.
 fn transaction(command: &str, exec: &str) -> String {
     format!("+OK\r\n{}{exec}", command.repeat(8))
@@ -230,20 +233,20 @@ fn start_writes_the_plan_as_the_contract_says() {
     );
     assert_eq!(stderr(&output), expected);
 
-    // The median of 2000 and 7000 is 4500.
+    // The median of 2000 and 7000 is 4500. Every file weighs 100 more.
     assert_eq!(
         store.plan(),
         [
-            r#"{"files":["test/d_test.exs"],"predicted_ms":4500,"failed_first":true}"#,
-            r#"{"files":["test/a_test.exs"],"predicted_ms":7000,"failed_first":false}"#,
-            r#"{"files":["test/c_test.exs"],"predicted_ms":4500,"failed_first":false}"#,
+            r#"{"files":["test/d_test.exs"],"predicted_ms":4600,"failed_first":true}"#,
+            r#"{"files":["test/a_test.exs"],"predicted_ms":7100,"failed_first":false}"#,
+            r#"{"files":["test/c_test.exs"],"predicted_ms":4600,"failed_first":false}"#,
         ]
     );
     let shares = store.hash(&store.run_key("shares"));
     assert_eq!(shares.len(), 2);
     assert_eq!(
         shares["1"],
-        r#"{"files":["test/deep/b_test.exs"],"predicted_ms":2000}"#
+        r#"{"files":["test/deep/b_test.exs"],"predicted_ms":2100}"#
     );
     assert_eq!(shares["2"], r#"{"files":[],"predicted_ms":0}"#);
 
@@ -356,7 +359,7 @@ fn nothing_left_under_the_run_key_survives_a_start() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(
         store.plan(),
-        [r#"{"files":["test/a_test.exs"],"predicted_ms":1000,"failed_first":false}"#]
+        [r#"{"files":["test/a_test.exs"],"predicted_ms":1100,"failed_first":false}"#]
     );
     assert_eq!(store.hash(&store.run_key("shares")).len(), 2);
     let next: String = store.connection.get(store.run_key("next")).unwrap();
@@ -651,7 +654,7 @@ fn a_store_that_is_busy_makes_start_static_and_check_fail() {
             start("", "", &[CONNECTED, NO_HISTORY, "+OK\r\n", &line]),
             // At every command in the transaction, and at EXEC alone: as a
             // store really answers, and bare.
-            write_plan(&transaction(&line, "-EXECABORT discarded\r\n")),
+            write_plan(&transaction(&line, PREVIOUS_ERRORS)),
             write_plan(&transaction(
                 "+QUEUED\r\n",
                 &format!("-EXECABORT Transaction discarded because of: {busy}\r\n"),
@@ -711,7 +714,7 @@ fn a_store_that_refuses_makes_start_fail() {
         (
             "",
             "",
-            &write_plan(&transaction(read_only, "-EXECABORT discarded\r\n")),
+            &write_plan(&transaction(read_only, PREVIOUS_ERRORS)),
             "READONLY You can't write against a read only replica.",
         ),
         (

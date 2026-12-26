@@ -174,10 +174,12 @@ mod tests {
             ("redis://:sécret@h", "percent-encoded"),
             ("redis://:secret@h{x}", "percent-encoded"),
             ("redis://:secret@[::1", "the IPv6 address"),
-            // Fine for the lanes, but not for the client library.
+            // The client library refuses these. The lanes must too.
             ("redis://:secret%ff@h", "Password is not valid UTF-8"),
+            ("redis://secret%ff@h", "Username is not valid UTF-8"),
             ("redis://:secret@0.0.0.0", "wildcard address"),
             ("redis://:secret@[::]", "wildcard address"),
+            ("redis://:secret@[0:0::0]", "wildcard address"),
         ] {
             let message = connection_info(url).unwrap_err();
             assert!(message.contains(expected), "{url}: {message}");

@@ -11,8 +11,14 @@ use sha2::{Digest, Sha256};
 /// The smallest target for a batch.
 pub const DEFAULT_FLOOR_MS: u64 = 5000;
 
-/// The weight of every file when no duration is known at all.
-const FALLBACK_WEIGHT_MS: u32 = 1000;
+/// The duration of every file when none is known at all.
+const FALLBACK_DURATION_MS: u32 = 1000;
+
+/// Added to every duration, which leaves out what compiling and loading the
+/// file costs. Without it a batch would take thousands of fast files. Loading
+/// took 10 ms for a file of 4 tests and 84 ms for one of 25 on a fast desktop;
+/// a CI machine is slower.
+const LOAD_MS: u64 = 100;
 
 const TWO: NonZeroU64 = NonZeroU64::new(2).unwrap();
 
@@ -60,6 +66,7 @@ pub struct Share {
 
 struct Weighted<'a> {
     path: &'a str,
+    /// The duration and `LOAD_MS`.
     ms: u64,
 }
 
@@ -73,7 +80,7 @@ pub fn plan(
     floor_ms: u64,
 ) -> Plan {
     let default = median(files.iter().filter_map(|file| file.duration_ms).collect())
-        .unwrap_or(FALLBACK_WEIGHT_MS);
+        .unwrap_or(FALLBACK_DURATION_MS);
 
     let (mut fixed, mut failed_first, mut rest) = (Vec::new(), Vec::new(), Vec::new());
     for file in files {
@@ -84,7 +91,7 @@ pub fn plan(
         };
         group.push(Weighted {
             path: &file.path,
-            ms: file.duration_ms.unwrap_or(default).into(),
+            ms: LOAD_MS + u64::from(file.duration_ms.unwrap_or(default)),
         });
     }
 
@@ -206,34 +213,34 @@ mod tests {
         plan(files, &failed, lanes, divisor, DEFAULT_FLOOR_MS)
     }
 
-    /// Input for the hand-worked plan. Known durations, sorted: 1000 x4,
-    /// 2000 x2, 3000 x11, 4000 x2, 5000. The two middle ones of these 20 are
-    /// 3000, so m05 weighs 3000.
+    /// Input for the hand-worked plan. Known durations, sorted: 900 x4,
+    /// 1900 x2, 2900 x11, 3900 x2, 4900. The two middle ones of these 20 are
+    /// 2900, so that is m05's too. Every file weighs 100 more than that.
     fn worked_input() -> Vec<File> {
         vec![
-            pulled("u1", 1000),
-            pulled("u2", 1000),
-            pulled("t1", 2000),
-            pulled("t2", 2000),
-            pulled("m01", 3000),
-            pulled("m02", 3000),
-            pulled("m03", 3000),
-            pulled("m04", 3000),
+            pulled("u1", 900),
+            pulled("u2", 900),
+            pulled("t1", 1900),
+            pulled("t2", 1900),
+            pulled("m01", 2900),
+            pulled("m02", 2900),
+            pulled("m03", 2900),
+            pulled("m04", 2900),
             file("m05", None, None),
-            pulled("m06", 3000),
-            pulled("m07", 3000),
-            pulled("m08", 3000),
-            pulled("m09", 3000),
-            pulled("m10", 3000),
-            pulled("a", 4000),
+            pulled("m06", 2900),
+            pulled("m07", 2900),
+            pulled("m08", 2900),
+            pulled("m09", 2900),
+            pulled("m10", 2900),
+            pulled("a", 3900),
             // In the failed set.
-            pulled("x", 4000),
-            pulled("y", 1000),
-            pulled("z", 3000),
+            pulled("x", 3900),
+            pulled("y", 900),
+            pulled("z", 2900),
             // Fixed.
-            file("p", 5000, Some(Kind::Sync)),
-            file("q", 3000, Some(Kind::Grouped)),
-            file("r", 1000, Some(Kind::Sync)),
+            file("p", 4900, Some(Kind::Sync)),
+            file("q", 2900, Some(Kind::Grouped)),
+            file("r", 900, Some(Kind::Sync)),
         ]
     }
 
@@ -304,17 +311,17 @@ mod tests {
     }
 
     #[test]
-    fn without_history_every_file_weighs_a_second_and_is_pulled() {
+    fn without_history_every_file_lasts_a_second_and_is_pulled() {
         let files: Vec<File> = (0..12).map(|i| file(&i.to_string(), None, None)).collect();
         let plan = plan_with_defaults(&files, &[], 1);
         let predicted: Vec<_> = plan.batches.iter().map(|b| b.predicted_ms).collect();
-        // Targets: 12000 / 2, then the floor.
-        assert_eq!(predicted, [6000, 5000, 1000]);
+        // Each file weighs 1100. Targets: 13200 / 2, then the floor.
+        assert_eq!(predicted, [6600, 4400, 2200]);
         assert_eq!(plan.shares, [share(&[], 0)]);
     }
 
     #[test]
-    fn an_unknown_file_weighs_the_median_of_the_known_ones() {
+    fn an_unknown_file_lasts_the_median_of_the_known_ones() {
         // Fixed files count as known too.
         let files = [
             pulled("a", 100),
@@ -323,7 +330,7 @@ mod tests {
             file("new", None, Some(Kind::Grouped)),
         ];
         let plan = plan_with_defaults(&files, &[], 2);
-        assert_eq!(plan.shares, [share(&["b"], 9000), share(&["new"], 300)]);
+        assert_eq!(plan.shares, [share(&["b"], 9100), share(&["new"], 400)]);
     }
 
     #[test]
@@ -352,39 +359,54 @@ mod tests {
         let plan = plan_with_defaults(&files, &names, 1);
         assert_eq!(plan.batches.len(), 50);
         assert!(plan.batches.iter().all(|b| b.failed_first));
-        assert!(plan.batches.iter().all(|b| b.predicted_ms == 4000));
+        assert!(plan.batches.iter().all(|b| b.predicted_ms == 4200));
     }
 
     #[test]
     fn a_failed_path_that_is_not_in_the_run_is_ignored() {
         let plan = plan_with_defaults(&[pulled("a", 10)], &["deleted"], 1);
-        assert_eq!(plan.batches, [batch(&["a"], 10, false)]);
+        assert_eq!(plan.batches, [batch(&["a"], 110, false)]);
     }
 
     #[test]
     fn fixed_files_go_to_the_lightest_lane_and_ties_to_the_lower_one() {
         let sync = |name, ms| file(name, ms, Some(Kind::Sync));
         let files = [sync("a", 50), sync("b", 40), sync("c", 30), sync("d", 20)];
-        // a:1, b:2, c:3, d:3 (30), then e: 40, 50 and 50 stand, so lane 2.
+        // a:1, b:2, c:3, d:3 (130), then e: 150, 140 and 250 stand, so lane 2.
         let plan = plan_with_defaults(&[&files[..], &[sync("e", 5)]].concat(), &[], 3);
         assert_eq!(plan.batches, []);
         assert_eq!(
             plan.shares,
             [
-                share(&["a"], 50),
-                share(&["b", "e"], 45),
-                share(&["c", "d"], 50)
+                share(&["a"], 150),
+                share(&["b", "e"], 245),
+                share(&["c", "d"], 250)
             ]
         );
         let first = plan_with_defaults(&[sync("a", 1)], &[], 3).shares;
-        assert_eq!(first, [share(&["a"], 1), share(&[], 0), share(&[], 0)]);
+        assert_eq!(first, [share(&["a"], 101), share(&[], 0), share(&[], 0)]);
+    }
+
+    /// Durations of 0 ms leave only what loading costs.
+    #[test]
+    fn fast_files_are_spread_over_batches_and_lanes() {
+        let fast = |kind| -> Vec<File> {
+            let files = 0..200;
+            files.map(|i| file(&i.to_string(), 0, Some(kind))).collect()
+        };
+        // Targets: 20000 / 2, then the floor.
+        let plan = plan_with_defaults(&fast(Kind::Async), &[], 1);
+        let sizes: Vec<_> = plan.batches.iter().map(|b| b.files.len()).collect();
+        assert_eq!(sizes, [100, 50, 50]);
+        let plan = plan_with_defaults(&fast(Kind::Sync), &[], 4);
+        assert!(plan.shares.iter().all(|share| share.files.len() == 50));
     }
 
     #[test]
     fn a_huge_file_is_a_batch_of_its_own() {
         let plan = plan_with_defaults(&[pulled("a", u32::MAX), pulled("b", 1)], &[], 4);
-        let huge = batch(&["a"], u32::MAX.into(), false);
-        assert_eq!(plan.batches, [huge, batch(&["b"], 1, false)]);
+        let huge = batch(&["a"], u64::from(u32::MAX) + 100, false);
+        assert_eq!(plan.batches, [huge, batch(&["b"], 101, false)]);
     }
 
     #[test]

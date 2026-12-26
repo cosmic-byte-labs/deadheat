@@ -60,13 +60,14 @@ otherwise `sync` when any of its modules is not async, otherwise `async`.
 | `R:plan` | List | One JSON batch per element, in claim order. Index 0 is claimed first | start |
 | `R:shares` | Hash | lane → JSON share. One field per lane, also when the share is empty | start |
 | `R:next` | String | Index of the next batch to hand out. Starts at `0` | start, claim |
-| `R:holders` | Hash | batch index → lane that claimed it | claim |
+| `R:holders` | Hash | batch index → lane that claimed it, and `claim:<id>` → index of the batch that this claim was given | claim |
 | `R:done` | Hash | `b<index>` or `s<lane>` → `passed` or `failed` | done |
 
 A batch is `{"files":["test/a_test.exs"],"predicted_ms":5000,"failed_first":false}`.
 A share is `{"files":["test/b_test.exs"],"predicted_ms":1200}`.
 `files` is always an array, possibly empty for a share, never empty for a
-batch.
+batch. `predicted_ms` is the sum of the files' weights (see "The planner"),
+so it includes 100 ms per file for loading. Nothing depends on its value.
 
 ### Start
 
@@ -89,18 +90,26 @@ file, and when a listed file does not exist. Patterns follow Elixir's
 ### Claim
 
 `KEYS` = `R:plan`, `R:next`, `R:holders`. `ARGV` = lane, lifetime in
-seconds, the `batches` count from `R:meta`. Answers `{"finished"}`,
+seconds, the `batches` count from `R:meta`, claim. Answers `{"finished"}`,
 `{"batch", index, json}` or `{"gone"}`.
 
+The claim is `claim:` and a random ID, new for each claim and the same when
+a claim is sent again. The same claim always gets the same batch. A lane that
+is run again makes new claims, so it is not given the batches it held before.
+
 ```lua
-local i = tonumber(redis.call('GET', KEYS[2]))
-if not i then return {'gone'} end
+local next = redis.call('GET', KEYS[2])
+if not next then return {'gone'} end
+local held = redis.call('HGET', KEYS[3], ARGV[4])
+local i = tonumber(held or next)
 if i >= tonumber(ARGV[3]) then return {'finished'} end
 local batch = redis.call('LINDEX', KEYS[1], i)
 if not batch then return {'gone'} end
-redis.call('INCR', KEYS[2])
-redis.call('HSET', KEYS[3], tostring(i), ARGV[1])
-redis.call('EXPIRE', KEYS[3], ARGV[2])
+if not held then
+  redis.call('INCR', KEYS[2])
+  redis.call('HSET', KEYS[3], tostring(i), ARGV[1], ARGV[4], tostring(i))
+  redis.call('EXPIRE', KEYS[3], ARGV[2])
+end
 return {'batch', tostring(i), batch}
 ```
 
@@ -142,8 +151,7 @@ of 0. One whose modules all have `register: false` is done without a
 duration.
 
 A lane sends a command again when the connection was lost, for up to 10
-seconds. A claim whose answer was lost is then claimed a second time: the
-first batch stays with the lane, is never run, and `check` names it.
+seconds. A claim whose answer was lost then gets the same batch again.
 
 A lane marks its share done after the run, also when the share is empty.
 
@@ -196,9 +204,12 @@ A failed fixed share is different: its lane runs it again and can replace
 
 Runs in `deadheat start`.
 
-1. **Weights.** A file's weight is its branch duration, else its suite
-   duration, else the default. The default is the median of the weights
-   known for this run's files, or 1000 ms when none is known.
+1. **Weights.** A file's weight is its duration plus 100 ms. The duration
+   is its branch duration, else its suite duration, else the default. The
+   default is the median of the durations known for this run's files, or
+   1000 ms when none is known. The 100 ms stand for compiling and loading
+   the file, which a recorded duration leaves out: without them, thousands
+   of fast files would make one batch.
 2. **Kinds.** A file whose kind is `sync` or `grouped` goes to the fixed
    shares. Every other file, including one with no recorded kind, is
    pulled.
@@ -238,8 +249,7 @@ lane fails before it claims anything.
 
 When a lane is given neither patterns nor a file list, it also compares
 the default pattern's files with the files `mix test` would run in this
-project (`:test_paths`, `:test_pattern`, `:test_load_filters`; in an
-umbrella, those of its apps). When they differ, the lane fails in either mode,
+project (`:test_paths`, `:test_pattern`, `:test_load_filters`). When they differ, the lane fails in either mode,
 names a few of the files, and says to give start and the lanes patterns or
 a file list. Tests that `mix test` runs must not be left out silently.
 
@@ -279,6 +289,10 @@ without contacting the store and says that nothing was verified.
 
 Patterns and `--files-from` together are an error. The store URL starts
 with `redis://` or `valkey://`; TLS and unix sockets are not supported yet.
+Start, check and the lanes refuse the same URLs. A user name or password
+that is not valid UTF-8 once percent-decoded is refused, and so is a host
+that is a wildcard address, `0.0.0.0` or any spelling of `[::]`: servers
+listen on it, but it names no server.
 
 In a file list, paths are separated by newlines, or by NUL when the list
 contains one (`git ls-files -z`). Each is trimmed of surrounding white
@@ -293,6 +307,13 @@ The lane run is `mix deadheat.test`. It reads `DEADHEAT_MODE`,
 `DEADHEAT_RUN_KEY`, `DEADHEAT_LANE`, `DEADHEAT_LANES`,
 `DEADHEAT_REDIS_URL`, `DEADHEAT_SUITE`, `DEADHEAT_BRANCH` (with the same
 fallbacks as above) and `DEADHEAT_TRUSTED_BRANCH` (default `main`).
+With `DEADHEAT_DEBUG` set it prints a line for every claim.
+
+At the root of an umbrella the lane refuses to run: each application is a
+suite of its own, with its own start, lanes and check. Lanes of one run
+pass the same `--exclude`, `--include` and `--only`; nothing checks that.
+With `--warnings-as-errors` a batch whose files compiled with a warning is
+`failed`.
 
 A lane writes the suite durations only when its branch is the trusted
 branch and `GITHUB_HEAD_REF` is empty or unset. A pull request whose head

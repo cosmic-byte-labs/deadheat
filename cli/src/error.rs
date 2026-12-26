@@ -68,7 +68,9 @@ pub fn is_outage(error: &redis::RedisError) -> bool {
 
 /// Whether the store said that it cannot serve anyone for now.
 fn is_busy(answer: &str) -> bool {
-    // A store that cannot serve EXEC puts the reason behind this.
+    // A store that cannot serve EXEC puts the reason behind this. When it has
+    // refused an earlier command of the transaction, the answer to that one
+    // comes first, see `answer`.
     let wrapper = "EXECABORT Transaction discarded because of: ";
     let answer = answer.strip_prefix(wrapper).unwrap_or(answer);
     let code = answer.split(' ').next().unwrap_or_default();
@@ -89,5 +91,51 @@ fn answer(error: redis::RedisError) -> String {
     match first.as_deref() {
         Some([(_, first), ..]) => format!("{} {}", first.code(), first.details().unwrap_or("")),
         _ => text,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What real servers answered to EXEC when the commands before it had been
+    /// queued: Redis 7.2.17 and 8.12.2, Valkey 7.2.17 and 8.1.13. The four
+    /// agree, except that Valkey 8 calls itself Valkey.
+    #[test]
+    fn knows_a_busy_store_by_its_answer_to_exec() {
+        let script = "is busy running a script. You can only call";
+        let discarded = "EXECABORT Transaction discarded because of:";
+        for name in ["Redis", "Valkey"] {
+            for answer in [
+                // During EVAL and FCALL of an endless loop.
+                format!("{discarded} BUSY {name} {script} SCRIPT KILL or SHUTDOWN NOSAVE."),
+                format!("{discarded} BUSY {name} {script} FUNCTION KILL or SHUTDOWN NOSAVE."),
+                // During DEBUG RELOAD.
+                format!("{discarded} LOADING {name} is loading the dataset in memory"),
+            ] {
+                assert!(is_busy(&answer), "{answer}");
+            }
+        }
+        for answer in [
+            // A writable replica without its master. A read-only one answers
+            // READONLY, below.
+            "EXECABORT Transaction discarded because of: MASTERDOWN Link with MASTER is down and \
+             replica-serve-stale-data is set to 'no'.",
+            // In cluster mode, without the wrapper: another slot or this one
+            // has no node, this one is moving.
+            "CLUSTERDOWN The cluster is down",
+            "CLUSTERDOWN Hash slot not served",
+            "TRYAGAIN Multiple keys request during rehashing of slot",
+        ] {
+            assert!(is_busy(answer), "{answer}");
+        }
+        for refusal in [
+            "READONLY You can't write against a read only replica.",
+            "OOM command not allowed when used memory > 'maxmemory'.",
+            "NOREPLICAS Not enough good replicas to write.",
+        ] {
+            let answer = format!("{discarded} {refusal}");
+            assert!(!is_busy(&answer), "{answer}");
+        }
     }
 }

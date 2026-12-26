@@ -8,6 +8,11 @@ use std::path::{Path, PathBuf};
 
 use crate::error::Error;
 
+/// How many directories a pattern may lead through. Each way to a directory
+/// counts, and where cycles of symbolic links cross there is no end to them.
+/// Elixir does not finish there either.
+const DIRECTORY_LIMIT: usize = 1_000_000;
+
 /// Everything that matches the pattern, directories included, in no
 /// particular order. Relative patterns are looked up in `root` and give
 /// relative paths.
@@ -26,6 +31,7 @@ pub fn wildcard(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, Error> {
     let mut search = Search {
         root,
         found: Vec::new(),
+        listed: 0,
     };
     search.walk(start, &parts)?;
     Ok(search.found)
@@ -34,6 +40,7 @@ pub fn wildcard(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, Error> {
 struct Search<'a> {
     root: &'a Path,
     found: Vec<PathBuf>,
+    listed: usize,
 }
 
 impl Search<'_> {
@@ -73,10 +80,21 @@ impl Search<'_> {
 
     /// The names in a directory that are not hidden. Anything that is not a
     /// directory has none.
-    fn list(&self, dir: &Path) -> Result<Vec<OsString>, Error> {
+    ///
+    /// A single cycle of symbolic links ends here, and for Elixir at the same
+    /// path: the system follows only so many links in one path (40 on Linux).
+    fn list(&mut self, dir: &Path) -> Result<Vec<OsString>, Error> {
         let dir = self.root.join(dir);
         if !dir.is_dir() {
             return Ok(Vec::new());
+        }
+        self.listed += 1;
+        if self.listed > DIRECTORY_LIMIT {
+            return Err(Error::Failed(format!(
+                "a pattern leads through more than {DIRECTORY_LIMIT} directories, last {}\n  \
+                 Do symbolic links lead back to a directory above them?",
+                dir.display()
+            )));
         }
         let names = dir.read_dir().and_then(|entries| {
             entries

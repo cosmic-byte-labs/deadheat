@@ -327,7 +327,7 @@ Rules for the other operations:
 
 The start step and the end step run on machines that only plan and check.
 In many workflows that is a small job with no Elixir on it and no compiled
-project. So both are commands of one program, `deadheat`, written in Go and
+project. So both are commands of one program, `deadheat`, written in Rust and
 shipped as a single executable.
 
 - **Nothing to install.** The workflow downloads one file, pinned to a
@@ -365,10 +365,10 @@ is computed by the lanes alone, so that rule exists once.
 
 The cost is two codebases in two languages, released together.
 
-Why Go: the program is small, Go builds one executable for every platform
-from one machine, and it has a mature Redis client. Rust would do as well.
-Elixir was the first choice and was dropped because it needs the Erlang
-runtime set up in the job before it can run.
+Why Rust: the program is small, Rust builds one self-contained executable
+per platform that starts in milliseconds, and it has a mature Redis client.
+Go would do as well. Elixir was the first choice and was dropped because it
+needs the Erlang runtime set up in the job before it can run.
 
 ### The run key and the start step
 
@@ -755,7 +755,7 @@ source is likely and not decided. A hosted service is not planned.
 
 | Part | What it is |
 | --- | --- |
-| Program | `deadheat start` and `deadheat check`, in Go. Holds the planner |
+| Program | `deadheat start` and `deadheat check`, in Rust. Holds the planner |
 | Planner | Files and weights in, plan out. Runs in the start step |
 | Store | The interface to Redis and the scripts behind each operation. A local file store for trying things on one machine |
 | Runner adapter | Feeds claimed batches into a live test process. ExUnit first |

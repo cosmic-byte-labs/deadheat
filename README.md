@@ -6,7 +6,7 @@ A static test split is fixed before the run, so it cannot know which lane
 lands on a slow machine. Deadheat lets each lane pull work at run time: a slow
 machine claims less often, and all lanes cross the line together.
 
-It is an Elixir library for the test jobs, a small Go program that plans
+It is an Elixir library for the test jobs, a small Rust program that plans
 and checks a run, and one Redis.
 
 Status: early. The ExUnit adapter and a local file store come first.
@@ -49,7 +49,7 @@ For a 10-lane suite of about 11,000 files this is roughly 80 claims per run.
 
 | Part | What it does |
 | --- | --- |
-| Program | `deadheat start` and `deadheat check`, one executable in Go with nothing to install. Holds the planner |
+| Program | `deadheat start` and `deadheat check`, one executable in Rust with nothing to install. Holds the planner |
 | Store | Atomic claim, leases, done markers and the durations, in Redis |
 | Runner adapter | Feeds claimed batches into a live test process; ExUnit first |
 | Mix tasks | The lane run, the gate and setup |

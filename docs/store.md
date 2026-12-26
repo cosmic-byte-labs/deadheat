@@ -1,0 +1,302 @@
+# Store layout, version 1
+
+This is the contract between the two halves of Deadheat:
+
+- the `deadheat` program (Rust), which plans a run and checks it;
+- the Elixir library, which runs inside each test lane.
+
+They share nothing but the data described here. Change this file and the
+layout version together.
+
+## Proof-of-concept scope
+
+Built: the planner, `deadheat start`, `deadheat check`, the lane run on
+ExUnit with pulled async files and fixed shares, durations and failures
+written back, failures first, the static fallback.
+
+Not built yet: leases and re-claiming from lost lanes, replay on a
+restarted lane, the stop rule, the gate, the setup task, Redis Cluster
+testing.
+
+## Names
+
+| Name | Rule |
+| --- | --- |
+| Suite | `[A-Za-z0-9_.-]+`. Default `default` |
+| Run ID, attempt | `[A-Za-z0-9_.-]+` |
+| Run key | `<suite>:<run id>:<attempt>` |
+| Lane | An integer from 1 to the number of lanes, as a decimal string |
+| Path | A test file path relative to the project root, with forward slashes and no leading `./` |
+| Branch | Any string |
+
+All durations are whole milliseconds, stored as decimal strings.
+
+## History keys
+
+`S` stands for `deadheat:{<suite>}`.
+
+| Key | Type | Content | Lifetime |
+| --- | --- | --- | --- |
+| `S:durations` | Hash | path → ms. Written by runs on the trusted branch | None |
+| `S:kinds` | Hash | path → `async`, `sync` or `grouped`. Written by every run | None |
+| `S:branch:<branch>:durations` | Hash | path → ms. Written by runs on any other branch | 14 days, reset on each write |
+| `S:branch:<branch>:failed` | Set | paths that failed when this branch last ran them | 14 days, reset on each write |
+
+A lane on the trusted branch writes `S:durations` (see the last section
+for what counts). Any other lane writes `S:branch:<branch>:durations`.
+Both write `S:kinds` and their own branch's failed set.
+
+A file's kind is `grouped` when any of its modules is async with a group,
+otherwise `sync` when any of its modules is not async, otherwise `async`.
+
+## Run keys
+
+`R` stands for `deadheat:{<run key>}`. Every run key lives 7 days
+(604800 seconds).
+
+| Key | Type | Content | Written by |
+| --- | --- | --- | --- |
+| `R:meta` | Hash | `layout` = `1`, `suite`, `branch`, `lanes`, `batches` (count), `files` (count), `files_sha256`, `created` (Unix seconds) | start |
+| `R:plan` | List | One JSON batch per element, in claim order. Index 0 is claimed first | start |
+| `R:shares` | Hash | lane → JSON share. One field per lane, also when the share is empty | start |
+| `R:next` | String | Index of the next batch to hand out. Starts at `0` | start, claim |
+| `R:holders` | Hash | batch index → lane that claimed it | claim |
+| `R:done` | Hash | `b<index>` or `s<lane>` → `passed` or `failed` | done |
+
+A batch is `{"files":["test/a_test.exs"],"predicted_ms":5000,"failed_first":false}`.
+A share is `{"files":["test/b_test.exs"],"predicted_ms":1200}`.
+`files` is always an array, possibly empty for a share, never empty for a
+batch.
+
+### Start
+
+`deadheat start` writes `R:meta`, `R:plan`, `R:shares` and `R:next` in one
+`MULTI`/`EXEC` and sets their lifetimes. The same transaction first deletes
+all six run keys, so nothing left under the run key survives.
+
+`files_sha256` is the lowercase hex SHA-256 of the run's paths, sorted
+bytewise and each followed by a newline. If `R:meta` already exists, start
+writes nothing. When the existing `layout`, `suite`, `branch`, `lanes` and
+`files_sha256` equal its own, it reports the existing run as mode `pull`:
+starting twice with one run key is harmless. When any differs, two
+different jobs are using one run key, and start fails and says to give each
+its own suite name.
+
+Start fails when the run has no test files, when a pattern matches no
+file, and when a listed file does not exist. Patterns follow Elixir's
+`Path.wildcard/1`, including `{a,b}`.
+
+### Claim
+
+`KEYS` = `R:plan`, `R:next`, `R:holders`. `ARGV` = lane, lifetime in
+seconds, the `batches` count from `R:meta`. Answers `{"finished"}`,
+`{"batch", index, json}` or `{"gone"}`.
+
+```lua
+local i = tonumber(redis.call('GET', KEYS[2]))
+if not i then return {'gone'} end
+if i >= tonumber(ARGV[3]) then return {'finished'} end
+local batch = redis.call('LINDEX', KEYS[1], i)
+if not batch then return {'gone'} end
+redis.call('INCR', KEYS[2])
+redis.call('HSET', KEYS[3], tostring(i), ARGV[1])
+redis.call('EXPIRE', KEYS[3], ARGV[2])
+return {'batch', tostring(i), batch}
+```
+
+`gone` means the store has lost part of the run (a restart without saved
+data, an eviction, an expiry): the lane fails and says so. Without this a
+lost counter would hand every batch out a second time, and a lost plan
+would read as a finished run.
+
+Before its first claim a lane reads `R:meta`. A missing key means the run
+has expired or never started: the lane fails and says so. A `layout` other
+than `1` also fails the lane, with a message to update.
+
+### Done
+
+`KEYS` = `R:holders`, `R:done`. `ARGV` = id (`b<index>` or `s<lane>`),
+lane, `passed` or `failed`, lifetime in seconds. Answers `1` when applied
+and `0` when refused.
+
+```lua
+local id = ARGV[1]
+if string.sub(id, 1, 1) == 'b' then
+  if redis.call('HGET', KEYS[1], string.sub(id, 2)) ~= ARGV[2] then return 0 end
+else
+  if string.sub(id, 2) ~= ARGV[2] then return 0 end
+end
+if redis.call('HGET', KEYS[2], id) == 'passed' then return 0 end
+redis.call('HSET', KEYS[2], id, ARGV[3])
+redis.call('EXPIRE', KEYS[2], ARGV[4])
+return 1
+```
+
+Only the lane that holds a batch can finish it, and only a share's own
+lane can finish the share. A passed marker never changes. A lane whose
+done was refused does not write that batch's history.
+
+A batch is done when every test module that its files registered with
+ExUnit has finished. A file that registers none (no module, or only
+modules with `register: false`) is done without a duration.
+
+A lane sends a command again when the connection was lost, for up to 10
+seconds. A claim whose answer was lost is then claimed a second time: the
+first batch stays with the lane, is never run, and `check` names it.
+
+A lane marks its share done after the run, also when the share is empty.
+
+### Record durations
+
+One call per durations hash. `KEYS` = the hash. `ARGV` = lifetime in
+seconds (`0` for none), then path and ms in pairs. The stored value moves
+a third of the way towards each new measurement.
+
+```lua
+for i = 2, #ARGV, 2 do
+  local old = tonumber(redis.call('HGET', KEYS[1], ARGV[i]))
+  local m = tonumber(ARGV[i + 1])
+  local new = m
+  if old then new = math.floor(old + (m - old) / 3 + 0.5) end
+  redis.call('HSET', KEYS[1], ARGV[i], tostring(new))
+end
+if tonumber(ARGV[1]) > 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
+return (#ARGV - 1) / 2
+```
+
+After each batch or share that it finished, a lane writes, for every file
+in it:
+
+- its duration, only when the file passed;
+- its kind, when the file defined at least one module;
+- its place in the branch's failed set: added when it failed, removed when
+  it passed.
+
+A file's duration is the time from `module_started` to `module_finished`,
+summed over the modules it defined. A file has failed when one of its
+modules has failed or one of its tests is failed or invalid.
+
+### Check
+
+`deadheat check` reads `R:meta`, `R:plan`, `R:shares`, `R:holders` and
+`R:done`. It passes when `b0` to `b<batches-1>` and `s1` to `s<lanes>` are
+all `passed` in `R:done`. Otherwise it fails and names what is missing or
+failed, with its files and the lane that holds it, if any.
+
+A `failed` batch fails the check because a lane that is run again does not
+run its batches again: they are already claimed, and replay is not built.
+Without this rule, running the failed lane again would turn the run green
+with the failing tests never run. Until replay exists, a run with a failed
+batch stays red until all jobs are run again, which makes a new run key.
+A failed fixed share is different: its lane runs it again and can replace
+`failed` with `passed`.
+
+## The planner
+
+Runs in `deadheat start`.
+
+1. **Weights.** A file's weight is its branch duration, else its suite
+   duration, else the default. The default is the median of the weights
+   known for this run's files, or 1000 ms when none is known.
+2. **Kinds.** A file whose kind is `sync` or `grouped` goes to the fixed
+   shares. Every other file, including one with no recorded kind, is
+   pulled.
+3. **Fixed shares.** Sort the fixed files by weight, largest first, ties
+   by path hash. Give each to the lane whose share is lightest so far,
+   ties to the lower lane number.
+4. **Failed files.** The pulled files that are in the branch's failed set
+   are cut first, in the same order as below, with the target fixed at the
+   floor. Their batches have `failed_first` true. A failed path that is
+   not among this run's files is ignored.
+5. **The rest.** Sort by weight, largest first. Ties are broken by the
+   SHA-256 of the path's UTF-8 bytes, compared byte by byte, smallest
+   first. `remaining` starts as the sum of their weights. Until no file is
+   left: `target = max(floor, remaining / divisor)`; the batch takes the
+   next file, then keeps taking the next file while the batch's sum plus
+   that file's weight is at most `target`; subtract the batch's sum from
+   `remaining`.
+
+`divisor` defaults to twice the number of lanes and `floor` to 5000 ms.
+
+## The static split
+
+Used by the lanes when the mode is `static`. It needs no store. Sort the
+run's test files by the lowercase hex SHA-256 of their path. The file at
+position `i`, counted from 0, belongs to lane `(i mod lanes) + 1`.
+
+Without a store the lanes cannot learn the start step's file list, so
+`mix deadheat.test` takes the same patterns and `--files-from` as
+`deadheat start`, with the same rules and the same default. A workflow that
+gives start a file list gives the lanes the same one.
+
+In pull mode the plan decides what runs, but the lane still works out its
+own file list and compares its SHA-256 with `files_sha256` in `R:meta`.
+When they differ, start and the lane disagree about what the suite is (a
+different checkout, or patterns given to one and not the other), and the
+lane fails before it claims anything.
+
+When a lane is given neither patterns nor a file list, it also compares
+the default pattern's files with the files `mix test` would run in this
+project (`:test_paths`, `:test_pattern`, `:test_load_filters`,
+`:test_ignore_filters`). When they differ, the lane fails in either mode,
+names a few of the files, and says to give start and the lanes patterns or
+a file list. Tests that `mix test` runs must not be left out silently.
+
+Nothing verifies a static run: a lane job that never ran is not noticed.
+`deadheat check` says so.
+
+## Command line
+
+```
+deadheat start --lanes N [patterns...]
+deadheat check
+```
+
+| Setting | Flag | Environment | Default |
+| --- | --- | --- | --- |
+| Store | `--redis-url` | `DEADHEAT_REDIS_URL` | none; without it the mode is `static` |
+| Suite | `--suite` | `DEADHEAT_SUITE` | `default` |
+| Branch | `--branch` | `DEADHEAT_BRANCH`, then `GITHUB_HEAD_REF`, then `GITHUB_REF_NAME` | required in pull mode |
+| Run ID | `--run-id` | `DEADHEAT_RUN_ID`, then `GITHUB_RUN_ID` | required |
+| Attempt | `--attempt` | `DEADHEAT_ATTEMPT`, then `GITHUB_RUN_ATTEMPT` | `1` |
+| Lanes | `--lanes` | `DEADHEAT_LANES` | required |
+| File list | `--files-from FILE` (`-` for standard input, one path per line) | | the patterns, default `test/**/*_test.exs` |
+| Run key (check) | `--run-key` | `DEADHEAT_RUN_KEY` | required in pull mode |
+| Mode (check) | `--mode` | `DEADHEAT_MODE` | required |
+
+`start` prints two lines to standard output, `mode=pull` or `mode=static`
+and `run_key=<key>`, and appends the same lines to the file named by
+`GITHUB_OUTPUT` when that is set. Everything else goes to standard error.
+A store that cannot be reached gives `mode=static` and exit status 0:
+no connection, or no answer. Start gives up 10 seconds after it began to
+talk to the store, whatever the store does. A store that answers but
+refuses (a wrong password, a read-only server, a key of the wrong type) is
+a mistake in the setup, not an outage: start fails. A store that answers
+that it is busy for now (`LOADING`, `BUSY`, `TRYAGAIN`, `MASTERDOWN`,
+`CLUSTERDOWN`) counts as unreachable. `check` in mode `static` exits 0
+without contacting the store and says that nothing was verified.
+
+Patterns and `--files-from` together are an error. The store URL starts
+with `redis://` or `valkey://`; TLS and unix sockets are not supported yet.
+
+In a file list, paths are separated by newlines, or by NUL when the list
+contains one (`git ls-files -z`). Each is trimmed of surrounding white
+space, empty ones are skipped, and a byte order mark at the start is
+dropped.
+
+Values are trimmed of surrounding white space, and an empty value counts
+as unset. GitHub sets `GITHUB_HEAD_REF` to an empty string outside pull
+requests.
+
+The lane run is `mix deadheat.test`. It reads `DEADHEAT_MODE`,
+`DEADHEAT_RUN_KEY`, `DEADHEAT_LANE`, `DEADHEAT_LANES`,
+`DEADHEAT_REDIS_URL`, `DEADHEAT_SUITE`, `DEADHEAT_BRANCH` (with the same
+fallbacks as above) and `DEADHEAT_TRUSTED_BRANCH` (default `main`).
+
+A lane writes the suite durations only when its branch is the trusted
+branch and `GITHUB_HEAD_REF` is empty or unset. A pull request whose head
+branch happens to be called `main` writes branch durations.
+
+Two jobs in one workflow that run different projects, or one project on
+different versions, must each have their own suite name. With the same
+suite and run ID they would share one plan.

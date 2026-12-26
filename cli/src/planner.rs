@@ -1,0 +1,396 @@
+//! Cuts a run into batches and shares. Pure: the same input, in any order,
+//! gives the same plan.
+
+use std::cmp::Reverse;
+use std::collections::HashSet;
+use std::num::{NonZeroU16, NonZeroU64};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// The smallest target for a batch.
+pub const DEFAULT_FLOOR_MS: u64 = 5000;
+
+/// The weight of every file when no duration is known at all.
+const FALLBACK_WEIGHT_MS: u32 = 1000;
+
+const TWO: NonZeroU64 = NonZeroU64::new(2).unwrap();
+
+/// A batch aims for this fraction of the work that is left: half a lane's part.
+pub fn default_divisor(lanes: NonZeroU16) -> NonZeroU64 {
+    NonZeroU64::from(lanes).saturating_mul(TWO)
+}
+
+/// A test file with what earlier runs recorded about it.
+#[derive(Debug, Clone)]
+pub struct File {
+    pub path: String,
+    /// 32 bits hold 49 days, and keep every sum within 64 bits.
+    pub duration_ms: Option<u32>,
+    pub kind: Option<Kind>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kind {
+    Async,
+    Sync,
+    Grouped,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Plan {
+    /// In claim order.
+    pub batches: Vec<Batch>,
+    /// One per lane, lane 1 first.
+    pub shares: Vec<Share>,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct Batch {
+    pub files: Vec<String>,
+    pub predicted_ms: u64,
+    pub failed_first: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Share {
+    pub files: Vec<String>,
+    pub predicted_ms: u64,
+}
+
+struct Weighted<'a> {
+    path: &'a str,
+    ms: u64,
+}
+
+/// Plans `files`, which must hold each path once. `failed` may name files that
+/// are not part of this run.
+pub fn plan(
+    files: &[File],
+    failed: &HashSet<String>,
+    lanes: NonZeroU16,
+    divisor: NonZeroU64,
+    floor_ms: u64,
+) -> Plan {
+    let default = median(files.iter().filter_map(|file| file.duration_ms).collect())
+        .unwrap_or(FALLBACK_WEIGHT_MS);
+
+    let (mut fixed, mut failed_first, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+    for file in files {
+        let group = match file.kind {
+            Some(Kind::Sync | Kind::Grouped) => &mut fixed,
+            Some(Kind::Async) | None if failed.contains(&file.path) => &mut failed_first,
+            Some(Kind::Async) | None => &mut rest,
+        };
+        group.push(Weighted {
+            path: &file.path,
+            ms: file.duration_ms.unwrap_or(default).into(),
+        });
+    }
+
+    let mut batches = cut(failed_first, true, |_| floor_ms);
+    batches.extend(cut(rest, false, |remaining| {
+        floor_ms.max(remaining / divisor)
+    }));
+    Plan {
+        batches,
+        shares: share_out(fixed, lanes),
+    }
+}
+
+/// The middle value; for an even count the mean of the two middle values,
+/// rounded down.
+fn median(mut values: Vec<u32>) -> Option<u32> {
+    values.sort_unstable();
+    let upper = *values.get(values.len() / 2)?;
+    if values.len() % 2 == 1 {
+        return Some(upper);
+    }
+    let lower = values[values.len() / 2 - 1];
+    Some(lower.midpoint(upper))
+}
+
+/// Largest first, ties by the SHA-256 of the path.
+fn sort(files: &mut [Weighted]) {
+    files.sort_by_cached_key(|file| {
+        (
+            Reverse(file.ms),
+            <[u8; 32]>::from(Sha256::digest(file.path)),
+        )
+    });
+}
+
+/// Cuts files into batches. `target` gives a batch's target from the weight
+/// not yet cut; only a batch of a single file may exceed it.
+fn cut(mut files: Vec<Weighted>, failed_first: bool, target: impl Fn(u64) -> u64) -> Vec<Batch> {
+    sort(&mut files);
+    let mut remaining: u64 = files.iter().map(|file| file.ms).sum();
+    let mut batches = Vec::new();
+    let mut files = files.into_iter().peekable();
+
+    while let Some(first) = files.next() {
+        let target = target(remaining);
+        let mut batch = Batch {
+            files: vec![first.path.to_string()],
+            predicted_ms: first.ms,
+            failed_first,
+        };
+        while let Some(next) = files.next_if(|next| batch.predicted_ms + next.ms <= target) {
+            batch.files.push(next.path.to_string());
+            batch.predicted_ms += next.ms;
+        }
+        remaining -= batch.predicted_ms;
+        batches.push(batch);
+    }
+    batches
+}
+
+/// Gives each file to the lane with the lightest share so far.
+fn share_out(mut files: Vec<Weighted>, lanes: NonZeroU16) -> Vec<Share> {
+    sort(&mut files);
+    let mut shares: Vec<Share> = (0..lanes.get()).map(|_| Share::default()).collect();
+    for file in files {
+        // min_by_key returns the first of equals: the lower lane number.
+        if let Some(lightest) = shares.iter_mut().min_by_key(|share| share.predicted_ms) {
+            lightest.files.push(file.path.to_string());
+            lightest.predicted_ms += file.ms;
+        }
+    }
+    shares
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(name: &str, duration_ms: impl Into<Option<u32>>, kind: Option<Kind>) -> File {
+        File {
+            path: path(name),
+            duration_ms: duration_ms.into(),
+            kind,
+        }
+    }
+
+    /// An async file.
+    fn pulled(name: &str, duration_ms: impl Into<Option<u32>>) -> File {
+        file(name, duration_ms, Some(Kind::Async))
+    }
+
+    fn path(name: &str) -> String {
+        format!("test/{name}_test.exs")
+    }
+
+    fn paths(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| path(name)).collect()
+    }
+
+    fn batch(names: &[&str], predicted_ms: u64, failed_first: bool) -> Batch {
+        Batch {
+            files: paths(names),
+            predicted_ms,
+            failed_first,
+        }
+    }
+
+    fn share(names: &[&str], predicted_ms: u64) -> Share {
+        Share {
+            files: paths(names),
+            predicted_ms,
+        }
+    }
+
+    fn plan_with_defaults(files: &[File], failed: &[&str], lanes: u16) -> Plan {
+        let lanes = NonZeroU16::new(lanes).unwrap();
+        let failed = paths(failed).into_iter().collect();
+        let divisor = default_divisor(lanes);
+        plan(files, &failed, lanes, divisor, DEFAULT_FLOOR_MS)
+    }
+
+    /// Input for the hand-worked plan. Known durations, sorted: 1000 x4,
+    /// 2000 x2, 3000 x11, 4000 x2, 5000. The two middle ones of these 20 are
+    /// 3000, so m05 weighs 3000.
+    fn worked_input() -> Vec<File> {
+        vec![
+            pulled("u1", 1000),
+            pulled("u2", 1000),
+            pulled("t1", 2000),
+            pulled("t2", 2000),
+            pulled("m01", 3000),
+            pulled("m02", 3000),
+            pulled("m03", 3000),
+            pulled("m04", 3000),
+            file("m05", None, None),
+            pulled("m06", 3000),
+            pulled("m07", 3000),
+            pulled("m08", 3000),
+            pulled("m09", 3000),
+            pulled("m10", 3000),
+            pulled("a", 4000),
+            // In the failed set.
+            pulled("x", 4000),
+            pulled("y", 1000),
+            pulled("z", 3000),
+            // Fixed.
+            file("p", 5000, Some(Kind::Sync)),
+            file("q", 3000, Some(Kind::Grouped)),
+            file("r", 1000, Some(Kind::Sync)),
+        ]
+    }
+
+    /// Worked on paper for 2 lanes: divisor 4, floor 5000. Tie order taken
+    /// from `sha256sum`: m04 m01 m09 m05 m02 m03 m10 m06 m08 m07, t1 t2, u2 u1.
+    #[test]
+    fn a_plan_worked_by_hand() {
+        let expected = Plan {
+            batches: vec![
+                // Failed, target 5000: 4000 + 3000 is too much.
+                batch(&["x"], 4000, true),
+                batch(&["z", "y"], 4000, true),
+                // The rest is 40000. Target 10000, reached exactly.
+                batch(&["a", "m04", "m01"], 10000, false),
+                // 30000 left, target 7500.
+                batch(&["m09", "m05"], 6000, false),
+                // 24000 left, target 6000.
+                batch(&["m02", "m03"], 6000, false),
+                // 18000 left, a quarter is 4500, so from here on the floor.
+                batch(&["m10"], 3000, false),
+                batch(&["m06"], 3000, false),
+                batch(&["m08"], 3000, false),
+                // 3000 + 2000 reaches the floor exactly.
+                batch(&["m07", "t1"], 5000, false),
+                // 4000 left.
+                batch(&["t2", "u2", "u1"], 4000, false),
+            ],
+            // r goes to lane 2: 3000 is lighter than 5000. It has failed
+            // before, but fixed files are never pulled.
+            shares: vec![share(&["p"], 5000), share(&["q", "r"], 4000)],
+        };
+        let failed = ["x", "y", "z", "r", "deleted"];
+        assert_eq!(plan_with_defaults(&worked_input(), &failed, 2), expected);
+    }
+
+    #[test]
+    fn input_order_does_not_matter() {
+        let failed = ["x", "y", "z"];
+        let mut files = worked_input();
+        let expected = plan_with_defaults(&files, &failed, 2);
+        for _ in 0..files.len() {
+            files.rotate_left(1);
+            assert_eq!(plan_with_defaults(&files, &failed, 2), expected);
+        }
+        files.reverse();
+        assert_eq!(plan_with_defaults(&files, &failed, 2), expected);
+    }
+
+    #[test]
+    fn every_file_is_planned_once() {
+        let files: Vec<File> = (0..500)
+            .map(|i| {
+                let kind = [None, Some(Kind::Async), Some(Kind::Sync)][i % 3];
+                let duration = (i % 7 != 0).then_some((i * i % 9001) as u32);
+                file(&i.to_string(), duration, kind)
+            })
+            .collect();
+        let plan = plan_with_defaults(&files, &["1", "3", "4"], 5);
+
+        let batched = plan.batches.iter().flat_map(|batch| &batch.files);
+        let shared = plan.shares.iter().flat_map(|share| &share.files);
+        let mut planned: Vec<_> = batched.chain(shared).collect();
+        planned.sort();
+        let mut expected: Vec<_> = files.iter().map(|file| &file.path).collect();
+        expected.sort();
+        assert_eq!(planned, expected);
+        assert!(plan.batches.iter().all(|batch| !batch.files.is_empty()));
+    }
+
+    #[test]
+    fn without_history_every_file_weighs_a_second_and_is_pulled() {
+        let files: Vec<File> = (0..12).map(|i| file(&i.to_string(), None, None)).collect();
+        let plan = plan_with_defaults(&files, &[], 1);
+        let predicted: Vec<_> = plan.batches.iter().map(|b| b.predicted_ms).collect();
+        // Targets: 12000 / 2, then the floor.
+        assert_eq!(predicted, [6000, 5000, 1000]);
+        assert_eq!(plan.shares, [share(&[], 0)]);
+    }
+
+    #[test]
+    fn an_unknown_file_weighs_the_median_of_the_known_ones() {
+        // Fixed files count as known too.
+        let files = [
+            pulled("a", 100),
+            file("b", 9000, Some(Kind::Sync)),
+            pulled("c", 300),
+            file("new", None, Some(Kind::Grouped)),
+        ];
+        let plan = plan_with_defaults(&files, &[], 2);
+        assert_eq!(plan.shares, [share(&["b"], 9000), share(&["new"], 300)]);
+    }
+
+    #[test]
+    fn medians() {
+        assert_eq!(median(vec![]), None);
+        assert_eq!(median(vec![7]), Some(7));
+        assert_eq!(median(vec![9, 1, 5]), Some(5));
+        assert_eq!(median(vec![10, 1, 4, 5]), Some(4));
+        assert_eq!(median(vec![u32::MAX, u32::MAX]), Some(u32::MAX));
+    }
+
+    #[test]
+    fn ties_are_broken_by_the_hash_of_the_path() {
+        // sha256sum: a 0d6f.., c 6af2.., b b4e4..
+        let files = [pulled("a", 9000), pulled("b", 9000), pulled("c", 9000)];
+        let plan = plan_with_defaults(&files, &[], 2);
+        let order: Vec<_> = plan.batches.into_iter().flat_map(|b| b.files).collect();
+        assert_eq!(order, paths(&["a", "c", "b"]));
+    }
+
+    #[test]
+    fn failed_files_are_cut_at_the_floor_however_much_is_left() {
+        let files: Vec<File> = (0..100).map(|i| pulled(&i.to_string(), 2000)).collect();
+        let names: Vec<String> = (0..100).map(|i| i.to_string()).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let plan = plan_with_defaults(&files, &names, 1);
+        assert_eq!(plan.batches.len(), 50);
+        assert!(plan.batches.iter().all(|b| b.failed_first));
+        assert!(plan.batches.iter().all(|b| b.predicted_ms == 4000));
+    }
+
+    #[test]
+    fn a_failed_path_that_is_not_in_the_run_is_ignored() {
+        let plan = plan_with_defaults(&[pulled("a", 10)], &["deleted"], 1);
+        assert_eq!(plan.batches, [batch(&["a"], 10, false)]);
+    }
+
+    #[test]
+    fn fixed_files_go_to_the_lightest_lane_and_ties_to_the_lower_one() {
+        let sync = |name, ms| file(name, ms, Some(Kind::Sync));
+        let files = [sync("a", 50), sync("b", 40), sync("c", 30), sync("d", 20)];
+        // a:1, b:2, c:3, d:3 (30), then e: 40, 50 and 50 stand, so lane 2.
+        let plan = plan_with_defaults(&[&files[..], &[sync("e", 5)]].concat(), &[], 3);
+        assert_eq!(plan.batches, []);
+        assert_eq!(
+            plan.shares,
+            [
+                share(&["a"], 50),
+                share(&["b", "e"], 45),
+                share(&["c", "d"], 50)
+            ]
+        );
+        let first = plan_with_defaults(&[sync("a", 1)], &[], 3).shares;
+        assert_eq!(first, [share(&["a"], 1), share(&[], 0), share(&[], 0)]);
+    }
+
+    #[test]
+    fn a_huge_file_is_a_batch_of_its_own() {
+        let plan = plan_with_defaults(&[pulled("a", u32::MAX), pulled("b", 1)], &[], 4);
+        let huge = batch(&["a"], u32::MAX.into(), false);
+        assert_eq!(plan.batches, [huge, batch(&["b"], 1, false)]);
+    }
+
+    #[test]
+    fn no_files_give_no_batches_and_empty_shares() {
+        let plan = plan_with_defaults(&[], &["a"], 2);
+        assert_eq!(plan.batches, []);
+        assert_eq!(plan.shares, [share(&[], 0), share(&[], 0)]);
+    }
+}

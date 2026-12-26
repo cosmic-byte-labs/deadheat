@@ -1,0 +1,187 @@
+//! The store's URL: `redis://[[user]:password@]host[:port][/database]`.
+
+use std::net::Ipv6Addr;
+
+const SPECIAL: &str = "the store URL is not valid: special characters in the user name and \
+                       password must be percent-encoded, for example %2F for /";
+
+/// Accepts what the lanes accept (`lib/deadheat/store/url.ex`), so that no run
+/// is planned that no lane can join. The client library alone accepts more:
+/// unix sockets, other protocol versions, characters that must be encoded.
+///
+/// No message repeats the URL, which may hold a password.
+pub fn connection_info(url: &str) -> Result<redis::ConnectionInfo, String> {
+    let (scheme, rest) = url.split_once("://").unwrap_or_default();
+    match scheme.to_ascii_lowercase().as_str() {
+        "redis" | "valkey" => {}
+        "rediss" | "valkeys" => {
+            return problem("this build has no TLS support; use a redis:// URL");
+        }
+        "unix" | "redis+unix" | "valkey+unix" => {
+            return problem("the lanes cannot use a unix socket; use a redis:// URL");
+        }
+        _ => return problem("the store URL must start with redis://, as in redis://host:6379"),
+    }
+
+    let (rest, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let (server, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let (login, server) = server.split_once('@').unwrap_or(("", server));
+    // Also catches a password cut short by its own "/", "?" or "#": the "@"
+    // after it is then in one of the last three.
+    let encoded = allowed(login, ":") && [path, query, fragment].iter().all(|t| allowed(t, ":/?"));
+    if !encoded {
+        return problem(SPECIAL);
+    }
+
+    let (host, port) = if let Some(server) = server.strip_prefix('[') {
+        match server.split_once(']') {
+            Some((host, port)) if host.parse::<Ipv6Addr>().is_ok() => (host, port),
+            _ => return problem("the store URL is not valid: the IPv6 address is wrong"),
+        }
+    } else {
+        let (host, port) = server.split_at(server.find(':').unwrap_or(server.len()));
+        if !allowed(host, "") {
+            return problem(SPECIAL);
+        }
+        (host, port)
+    };
+    if host.is_empty() {
+        return problem("the store URL is not valid: the host is missing");
+    }
+    if !is_port(port) {
+        return problem("the store URL is not valid: the port must be between 1 and 65535");
+    }
+    // The client library takes "//" for no database and reads "/./2" as "/2".
+    let database = path.trim_matches('/');
+    let is_database = database.parse::<i64>().is_ok_and(|number| number >= 0);
+    if !is_database && !matches!(path, "" | "/") {
+        return problem("the store URL is not valid: the database must be a number");
+    }
+
+    // Without what follows the path, where "protocol" means something to the
+    // client library only.
+    let url = url.split(['?', '#']).next().unwrap_or_default();
+    url.parse().map_err(|error: redis::RedisError| {
+        // The library adds its own name for the kind of error.
+        let text = error.to_string();
+        let reason = text.split(" - ").next().unwrap_or_default();
+        format!("the store URL is not valid: {reason}")
+    })
+}
+
+fn problem<T>(message: &str) -> Result<T, String> {
+    Err(message.to_string())
+}
+
+/// Whether the text has only characters that a URL may have in every part, and
+/// the given ones.
+fn allowed(text: &str, more: &str) -> bool {
+    text.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-._~!$&'()*+,;=%".contains(c) || more.contains(c))
+}
+
+/// Whether the text is empty, or a colon and maybe a port.
+fn is_port(text: &str) -> bool {
+    let Some(port) = text.strip_prefix(':') else {
+        return text.is_empty();
+    };
+    let digits = port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit());
+    port.is_empty() || digits && port.parse::<u16>().is_ok_and(|port| port > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use redis::ConnectionAddr;
+
+    use super::*;
+
+    /// Keep in step with `test/deadheat/store/url_test.exs`.
+    #[test]
+    fn reads_what_the_lanes_read() {
+        type Login<'a> = (Option<&'a str>, Option<&'a str>);
+        let none: Login = (None, None);
+        for (url, host, port, database, login) in [
+            ("redis://cache", "cache", 6379, 0, none),
+            ("valkey://cache:1/2", "cache", 1, 2, none),
+            ("REDIS://Cache/", "Cache", 6379, 0, none),
+            ("redis://cache:/2/", "cache", 6379, 2, none),
+            ("redis://my_store:06379//2", "my_store", 6379, 2, none),
+            ("redis://:p%40ss@h", "h", 6379, 0, (None, Some("p@ss"))),
+            ("redis://:100%@h", "h", 6379, 0, (None, Some("100%"))),
+            ("redis://:a+b@h", "h", 6379, 0, (None, Some("a+b"))),
+            (
+                "redis://m%65:p:w@h/3",
+                "h",
+                6379,
+                3,
+                (Some("me"), Some("p:w")),
+            ),
+            // Without a password there is no login.
+            ("redis://me@h", "h", 6379, 0, (Some("me"), None)),
+            ("redis://me:@h", "h", 6379, 0, (Some("me"), None)),
+            ("redis://[::1]", "::1", 6379, 0, none),
+            ("redis://:pw@[::1]:1/2", "::1", 1, 2, (None, Some("pw"))),
+            ("redis://h/2?protocol=resp3#x", "h", 6379, 2, none),
+            ("redis://h?protocol=9", "h", 6379, 0, none),
+        ] {
+            let info = connection_info(url).unwrap();
+            let address = ConnectionAddr::Tcp(host.to_string(), port);
+            let settings = info.redis_settings();
+            assert_eq!(info.addr(), &address, "{url}");
+            assert_eq!(settings.db(), database, "{url}");
+            assert_eq!((settings.username(), settings.password()), login, "{url}");
+            assert_eq!(settings.protocol(), redis::ProtocolVersion::RESP2, "{url}");
+        }
+    }
+
+    #[test]
+    fn says_what_is_wrong_without_repeating_the_url() {
+        let (scheme, host) = ("must start with redis://", "the host is missing");
+        let (port, database) = ("the port must be", "the database must be a number");
+        for (url, expected) in [
+            ("rediss://:secret@h", "no TLS support"),
+            ("valkeys://:secret@h", "no TLS support"),
+            ("unix:///run/secret.sock", "cannot use a unix socket"),
+            ("redis+unix:///run/secret.sock", "cannot use a unix socket"),
+            ("valkey+unix:///run/secret.sock", "cannot use a unix socket"),
+            ("http://:secret@h", scheme),
+            ("secret", scheme),
+            ("secret:6379", scheme),
+            ("redis:secret", scheme),
+            ("redis://", host),
+            ("redis:///2", host),
+            ("redis://:secret@", host),
+            ("redis://:6379", host),
+            ("redis://:secret@h:0", port),
+            ("redis://:secret@h:70000", port),
+            ("redis://:secret@h:+1", port),
+            ("redis://:secret@h:secret", port),
+            ("redis://:secret@[::1]secret", port),
+            ("redis://:secret@[secret]", "the IPv6 address"),
+            ("redis://:secret@[::1%25eth0]", "the IPv6 address"),
+            ("redis://:secret@h/secret", database),
+            ("redis://:secret@h/-1", database),
+            ("redis://:secret@h/2/3", database),
+            ("redis://:secret@h//", database),
+            ("redis://:secret@h/./2", database),
+            ("redis://:se#cret@h", "percent-encoded"),
+            ("redis://secret:12/cret@h", "percent-encoded"),
+            ("redis://secret:12#cret@h", "percent-encoded"),
+            ("redis://secret:12?cret@h", "percent-encoded"),
+            ("redis://:secret@secret@h", "percent-encoded"),
+            ("redis://:secret secret@h", "percent-encoded"),
+            ("redis://:sécret@h", "percent-encoded"),
+            ("redis://:secret@h{x}", "percent-encoded"),
+            ("redis://:secret@[::1", "the IPv6 address"),
+            // Fine for the lanes, but not for the client library.
+            ("redis://:secret%ff@h", "Password is not valid UTF-8"),
+            ("redis://:secret@0.0.0.0", "wildcard address"),
+            ("redis://:secret@[::]", "wildcard address"),
+        ] {
+            let message = connection_info(url).unwrap_err();
+            assert!(message.contains(expected), "{url}: {message}");
+            assert!(!message.contains("cret"), "{message}");
+        }
+    }
+}

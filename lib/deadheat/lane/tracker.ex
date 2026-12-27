@@ -8,7 +8,8 @@ defmodule Deadheat.Lane.Tracker do
 
     * tells the lane when to claim another batch;
     * marks each batch done and writes its history the moment its last module
-      finishes, also while the lane itself is blocked waiting for the suite.
+      finishes, also while the lane itself is blocked waiting for the suite;
+    * marks the share, which passes only once the `after_suite` callbacks have run.
 
   Once the store fails it writes nothing more and answers every question with
   that error.
@@ -106,7 +107,12 @@ defmodule Deadheat.Lane.Tracker do
   end
 
   @doc """
-  Marks the lane's share done. To be called after the suite has ended.
+  Records what is left to record: the share, and batches with modules that never
+  registered. To be called after the suite has ended and before the project's
+  `after_suite` callbacks run, as the lane may not survive those.
+
+  A share that passed is marked failed until `confirm_share/1`, and its files get
+  their history as passed.
 
   Fails when a unit still has unfinished modules, which happens when a module's
   process was killed. Fails without marking the rest when ExUnit ran modules
@@ -114,6 +120,10 @@ defmodule Deadheat.Lane.Tracker do
   """
   @spec finish(pid()) :: :ok | {:error, error()}
   def finish(tracker), do: GenServer.call(tracker, :finish, :infinity)
+
+  @doc "Marks the share passed if it did. To be called when the callbacks have run."
+  @spec confirm_share(pid()) :: :ok | {:error, error()}
+  def confirm_share(tracker), do: GenServer.call(tracker, :confirm_share, :infinity)
 
   @impl true
   def init({store, config}) do
@@ -123,6 +133,7 @@ defmodule Deadheat.Lane.Tracker do
        config: config,
        progress: %Progress{},
        rejected: [],
+       share_passed?: false,
        waiting: nil,
        error: nil
      }}
@@ -175,6 +186,22 @@ defmodule Deadheat.Lane.Tracker do
     {:reply, reply, state}
   end
 
+  def handle_call(:confirm_share, _from, %{store: store, config: config} = state) do
+    reply =
+      cond do
+        state.error -> {:error, state.error}
+        state.share_passed? -> confirm(store, config)
+        true -> :ok
+      end
+
+    {:reply, reply, state}
+  end
+
+  # Refused when the lane is run again and its share passed before.
+  defp confirm(store, %{lane: lane} = config) do
+    with {:ok, _} <- Store.done(store, config.run_key, {:share, lane}, lane, :passed), do: :ok
+  end
+
   defp answer_waiting(%{waiting: nil} = state), do: state
 
   defp answer_waiting(state) do
@@ -196,18 +223,18 @@ defmodule Deadheat.Lane.Tracker do
 
   defp settle_unit(unit, state) do
     {outcomes, progress} = Progress.pop(state.progress, unit)
-    state = %{state | progress: progress}
+    passed? = Enum.all?(outcomes, & &1.passed?) and unit not in state.rejected
+    share_passed? = passed? and match?({:share, _}, unit)
+    state = %{state | progress: progress, share_passed?: state.share_passed? or share_passed?}
+    result = if passed? and not share_passed?, do: :passed, else: :failed
 
-    case mark_done(state, unit, outcomes) do
+    case mark_done(state, unit, result, outcomes) do
       :ok -> state
       {:error, reason} -> %{state | error: reason}
     end
   end
 
-  defp mark_done(%{store: store, config: config} = state, unit, outcomes) do
-    passed? = Enum.all?(outcomes, & &1.passed?) and unit not in state.rejected
-    result = if passed?, do: :passed, else: :failed
-
+  defp mark_done(%{store: store, config: config}, unit, result, outcomes) do
     case Store.done(store, config.run_key, unit, config.lane, result) do
       {:ok, :applied} -> write_history(store, config, outcomes)
       {:ok, :refused} -> :ok

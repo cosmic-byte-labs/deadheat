@@ -55,6 +55,7 @@ defmodule Deadheat.LanesTest do
   @same_name_twice "test/same_name_twice.exs"
   @same_name_a "test/same_name_a.exs"
   @same_name_b "test/same_name_b.exs"
+  @registers_callback "test/registers_callback.exs"
 
   # One line for each run of each module in the fixture project.
   @every_run ~w[
@@ -353,6 +354,82 @@ defmodule Deadheat.LanesTest do
 
       assert Enum.sort(Map.keys(hash(conn, key(suite, "durations")))) ==
                Enum.sort([@plain_a, @sync, @two_modules])
+    end
+
+    test "callbacks that test files register wait for the second suite too", context do
+      %{conn: conn, run_key: run_key} = context
+      shares = [[@registers_callback], []]
+      Seed.run(conn, run_key, batches: [[@plain_b]], shares: shares, shares_ms: [60_000, 0])
+
+      env = %{"DEADHEAT_BRANCH" => "main", "DEADHEAT_LANES" => "2"}
+      assert [{output, 0}] = run_lanes(context, 1, env, [@registers_callback, @plain_b])
+      assert runs(context) == ["Suite.RegistersCallbackTest", "Suite.PlainBTest"]
+
+      # Last registered, first run.
+      assert [_, "3 tests\ncallback before" <> _] = String.split(output, "from a test file: ")
+      assert hash(conn, key(run_key, "done")) == %{"b0" => "passed", "s1" => "passed"}
+    end
+
+    test "an after_suite callback that fails leaves the lane's work done", context do
+      %{conn: conn, suite: suite, run_key: run_key} = context
+      batches = [[@plain_b], [@unregistered_a]]
+      files = [@plain_b, @unregistered_a, @grouped]
+      Redix.command!(conn, ["SADD", key(suite, "branch:main:failed"), @grouped])
+
+      for how <- ["throw", "exit", "exit normally", "halt", "raise"] do
+        for name <- ~w(meta plan shares next holders done),
+            do: Redix.command!(conn, ["DEL", key(run_key, name)])
+
+        Redix.command!(conn, ["DEL", key(suite, "durations")])
+        Seed.run(conn, run_key, batches: batches, shares: [[@grouped]])
+
+        env = %{"DEADHEAT_BRANCH" => "main", "SUITE_CALLBACK" => how}
+        [{output, status}] = run_lanes(context, 1, env, files)
+        # Nothing can change the status of a VM that is halted.
+        assert status == if(how == "halt", do: 0, else: 1), output
+        assert output =~ "callback before the failing one"
+        refute output =~ "after_suite: "
+
+        assert hash(conn, key(run_key, "done")) ==
+                 %{"b0" => "passed", "b1" => "passed", "s1" => "failed"}
+
+        assert Enum.sort(Map.keys(hash(conn, key(suite, "durations")))) == [@grouped, @plain_b]
+        assert set(conn, key(suite, "branch:main:failed")) == []
+      end
+
+      # The lane is run again and nothing is wrong this time.
+      assert [{output, 0}] = run_lanes(context, 1, %{"DEADHEAT_BRANCH" => "main"}, files)
+      assert output =~ "after_suite: 1 tests, 0 failed"
+
+      assert hash(conn, key(run_key, "done")) ==
+               %{"b0" => "passed", "b1" => "passed", "s1" => "passed"}
+    end
+
+    test "a callback that raises after failed tests ends the lane as mix test ends", context do
+      %{conn: conn, suite: suite, run_key: run_key} = context
+      Seed.run(conn, run_key, batches: [[@plain_b]], shares: [[@sync, @failing]])
+
+      files = [@plain_b, @sync, @failing]
+      env = %{"SUITE_FAIL" => "1", "SUITE_CALLBACK" => "raise", "SUITE_LOG" => log(context)}
+      lane_env = Map.put(env, "DEADHEAT_BRANCH", "main")
+
+      outputs = [
+        mix(["test" | files], Map.put(env, "DEADHEAT_MODE", "static"), @project),
+        hd(run_lanes(context, 1, lane_env, files))
+      ]
+
+      for {output, status} <- outputs do
+        assert status == 1, output
+        assert output =~ "Failed: 1 test"
+        assert output =~ "callback before the failing one"
+        assert output =~ "an exception was raised:\n    ** (RuntimeError) residue found"
+        assert output =~ "test/test_helper.exs:"
+        refute output =~ "after_suite: "
+      end
+
+      assert hash(conn, key(run_key, "done")) == %{"b0" => "passed", "s1" => "failed"}
+      assert Enum.sort(Map.keys(hash(conn, key(suite, "durations")))) == [@plain_b, @sync]
+      assert set(conn, key(suite, "branch:main:failed")) == [@failing]
     end
 
     test "DEADHEAT_DEBUG prints each claim", context do

@@ -71,7 +71,25 @@ defmodule Deadheat.Lane.TrackerTest do
     assert hash(conn, done) == %{"b0" => "passed"}
 
     assert Tracker.finish(tracker) == :ok
+    assert hash(conn, done) == %{"b0" => "passed", "s1" => "failed"}
+    assert Tracker.confirm_share(tracker) == :ok
     assert hash(conn, done) == %{"b0" => "passed", "s1" => "passed"}
+  end
+
+  test "a share that failed or was rejected stays failed", context do
+    %{store: store, config: config, conn: conn, run_key: run_key} = context
+
+    for {failed?, reject?} <- [{true, false}, {false, true}] do
+      {:ok, tracker} = Tracker.start_link(store, config)
+      Tracker.registered(tracker, A, 1, false)
+      Tracker.loaded(tracker, {:share, 1}, [{"a", %{A => :sync}}], reject?)
+      Tracker.module_started(tracker, A, 0)
+      Tracker.module_finished(tracker, A, 0, failed?)
+
+      assert Tracker.finish(tracker) == :ok
+      assert Tracker.confirm_share(tracker) == :ok
+      assert hash(conn, key(run_key, "done")) == %{"s1" => "failed"}
+    end
   end
 
   test "a rejected batch is failed, but its files are not", context do

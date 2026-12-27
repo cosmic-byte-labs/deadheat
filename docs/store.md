@@ -196,7 +196,20 @@ duration.
 A lane sends a command again when the connection was lost, for up to 10
 seconds. A claim whose answer was lost then gets the same batch again.
 
-A lane marks its share done after the run, also when the share is empty.
+A lane marks its share done after the run, also when the share is empty. By
+then the outcome and the history of everything it ran are stored, and only
+then does it run the project's `ExUnit.after_suite` callbacks:
+
+1. when all its tests have ended it marks the share `failed`, whatever its
+   tests did, and writes the history of the share's files as they came out;
+2. it runs the callbacks;
+3. when all of them have returned and the share passed, it marks it `passed`.
+
+A callback that raises, throws, exits or halts the VM ends the lane between 1
+and 3. The share is then `failed`, not missing, so the check fails and does not
+report finished work as not done. The marker does not tell this from a failed
+test; the log of the lane does. The files that passed are not added to the
+branch's failed set, and their durations count.
 
 ### Record durations
 
@@ -253,6 +266,12 @@ with the failing tests never run. Until replay exists, a run with a failed
 batch stays red until all jobs are run again, which makes a new run key.
 A failed fixed share is different: its lane runs it again and can replace
 `failed` with `passed`.
+
+This holds for a share that failed because of an `after_suite` callback too.
+The callbacks then run again, but after the share only: what one of them found
+wrong after a batch may not show again. Run all jobs again to be sure. And as a
+passed marker never changes, a callback that fails only when a lane is run again
+after its share had passed fails the lane but not the check.
 
 ## The planner
 

@@ -29,6 +29,11 @@ defmodule Deadheat.Lane do
       report to a file may replace the report of the first. `ExUnit.after_suite/1`
       callbacks run once, at the very end, with the results of both.
 
+    * Those callbacks run when the outcome of every batch and of the share is in
+      the store. Until they have all returned the share counts as failed, so one
+      that raises, exits or halts the VM fails the run. As under `mix test`, the
+      callbacks after it do not run and the exit status is 1, unless it halted the VM.
+
     * ExUnit runs sync modules and async groups only after loading has ended.
       The planner puts files known to hold them in the fixed shares. Unknown
       ones are pulled, never delay a claim, and run at the end of the lane.
@@ -96,8 +101,7 @@ defmodule Deadheat.Lane do
 
         ExUnit.configure(
           formatters: Keyword.fetch!(configuration, :formatters) ++ [Formatter],
-          deadheat_tracker: tracker,
-          after_suite: []
+          deadheat_tracker: tracker
         )
 
         Tracker.watch_registrations(tracker)
@@ -120,10 +124,7 @@ defmodule Deadheat.Lane do
 
         with {:ok, result} <- run_share(lane, {:share, config.lane}, share.files),
              {:ok, result} <- run_rest(lane, result),
-             # Not after each suite: they may stop what the tests of a second one need.
-             Enum.each(configuration[:after_suite], & &1.(result.stats)),
-             :ok <- Tracker.finish(tracker),
-             do: {:ok, result}
+             do: finish(tracker, result)
       end
 
     format_error(result)
@@ -131,7 +132,7 @@ defmodule Deadheat.Lane do
 
   # Runs the share, and before it the batches up to the lane's limit.
   defp run_share(lane, unit, files) do
-    run_suite(lane.opts, fn ->
+    run_holding_callbacks(lane.opts, fn ->
       with {:ok, warned?} <- lane.load.(unit, files),
            do: pull(lane, lane.limit, count(0, files, warned?))
     end)
@@ -142,7 +143,7 @@ defmodule Deadheat.Lane do
     case log_claim(lane, lane.batches, 0) do
       {:ok, {:batch, _, _} = batch} ->
         load = fn -> load_batch(lane, lane.batches, batch, count(0, [], false)) end
-        with {:ok, rest} <- run_suite(lane.opts, load), do: {:ok, add(result, rest)}
+        with {:ok, rest} <- run_holding_callbacks(lane.opts, load), do: {:ok, add(result, rest)}
 
       {:ok, :finished} ->
         {:ok, result}
@@ -150,6 +151,34 @@ defmodule Deadheat.Lane do
       error ->
         error
     end
+  end
+
+  # Runs a suite without its `after_suite` callbacks and returns them. They may stop
+  # what the tests of a second suite need. Test files can register some too, so they
+  # are taken when all files are loaded, which is before ExUnit looks for them.
+  defp run_holding_callbacks(opts, load) do
+    run_suite(opts, fn ->
+      with {:ok, counts} <- load.() do
+        callbacks = Application.fetch_env!(:ex_unit, :after_suite)
+        ExUnit.configure(after_suite: [])
+        {:ok, Map.put(counts, :after_suite, callbacks)}
+      end
+    end)
+  end
+
+  # Records everything before the callbacks, as one that raises ends the lane.
+  defp finish(tracker, result) do
+    {callbacks, result} = Map.pop!(result, :after_suite)
+    finished = Tracker.finish(tracker)
+    run_callbacks(callbacks, result.stats)
+    confirmed = Tracker.confirm_share(tracker)
+    with :ok <- finished, :ok <- confirmed, do: {:ok, result}
+  end
+
+  # In a linked task, as ExUnit runs them. In the lane's own process one that exits
+  # with `:normal` would end the lane with status 0.
+  defp run_callbacks(callbacks, stats) do
+    fn -> Enum.each(callbacks, & &1.(stats)) end |> Task.async() |> Task.await(:infinity)
   end
 
   @doc "Runs `paths` as a lane in static mode. Takes `:compiler_options` as `run_pull/3` does."
@@ -207,11 +236,12 @@ defmodule Deadheat.Lane do
   defp count(batches, files, warned?),
     do: %{batches: batches, files: length(files), warnings?: warned?}
 
-  # Adds up counts, and the stats of two suites.
+  # Adds up counts, and the stats of two suites. The last callback runs first.
   defp add(a, b) do
     Map.merge(a, b, fn
       :stats, a, b -> add(a, b)
       :warnings?, a, b -> a or b
+      :after_suite, a, b -> b ++ a
       _, a, b -> a + b
     end)
   end

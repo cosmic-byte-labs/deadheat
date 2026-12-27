@@ -70,7 +70,9 @@ planned statically at first.
 A lane that claims again after its fixed share runs those files as a second
 suite in the same VM. The log then has two ExUnit summaries, and a formatter that
 writes a report file may keep only the second. `ExUnit.after_suite/1` callbacks
-run once, after both.
+run once, after both, when the lane has recorded what its tests did. If one raises,
+the lane fails as under `mix test`, and the completeness check reports the lane's
+fixed share as failed.
 
 ## Milestones
 

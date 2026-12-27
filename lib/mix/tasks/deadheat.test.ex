@@ -51,6 +51,8 @@ defmodule Mix.Tasks.Deadheat.Test do
 
   2 when a test failed and 1 when the lane could not do its work. With
   `--warnings-as-errors`, warnings make it 1 when all tests passed and 3 when not.
+  As in `mix test` it is 1 when an `ExUnit.after_suite/1` callback raises, also when
+  tests failed. In `pull` mode `deadheat check` then fails as well.
 
   ## Seeing what a lane claims
 

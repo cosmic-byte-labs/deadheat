@@ -132,8 +132,8 @@ defmodule Deadheat.LanesTest do
       ms = Map.new(hash(conn, durations), fn {path, ms} -> {path, String.to_integer(ms)} end)
       assert Enum.sort(Map.keys(ms)) == Enum.sort(@files -- [@failing, @failing_setup_all])
 
-      # 90000 moved a third of the way to a measurement of 300 ms or more.
-      assert ms[@plain_a] in 60_100..61_000
+      # 90000 is far more than double the measurement of 300 ms or more, so it is replaced.
+      assert ms[@plain_a] in 300..3_000
       # Both modules sleep 100 ms, the three parameter sets 50, 100 and 150 ms.
       assert ms[@two_modules] in 200..1_500
       assert ms[@parameterized] in 300..1_500
@@ -179,7 +179,7 @@ defmodule Deadheat.LanesTest do
 
       durations = hash(conn, key(suite, "durations"))
       assert Enum.sort(Map.keys(durations)) == Enum.sort(@files)
-      assert String.to_integer(durations[@plain_a]) in 60_100..61_000
+      assert String.to_integer(durations[@plain_a]) in 300..3_000
 
       assert hash(conn, key(suite, "branch:main:durations")) == %{}
       assert set(conn, key(suite, "branch:main:failed")) == []

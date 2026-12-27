@@ -127,11 +127,62 @@ defmodule Deadheat.StoreTest do
 
   test "durations move a third of the way", %{conn: conn, suite: suite} do
     assert :ok = Store.record_durations(conn, suite, :trusted, [{"a", 1000}, {"b", 10}])
-    assert :ok = Store.record_durations(conn, suite, :trusted, [{"a", 400}, {"b", 20}])
+    assert :ok = Store.record_durations(conn, suite, :trusted, [{"a", 700}, {"b", 13}])
     assert :ok = Store.record_durations(conn, suite, :trusted, [])
 
-    assert hash(conn, key(suite, "durations")) == %{"a" => "800", "b" => "13"}
+    assert hash(conn, key(suite, "durations")) == %{"a" => "900", "b" => "11"}
     assert Redix.command!(conn, ["TTL", key(suite, "durations")]) == -1
+  end
+
+  test "a duration below half or above double replaces the stored one", context do
+    %{conn: conn, suite: suite} = context
+
+    # Path, stored, measured, stored after that.
+    cases = [
+      {"fixed", 278_000, 8_000, 8_000},
+      {"slower", 8_000, 278_000, 278_000},
+      {"half", 1_000, 500, 833},
+      {"below half", 1_000, 499, 499},
+      {"below half of an odd number", 1_001, 500, 500},
+      {"double", 1_000, 2_000, 1_333},
+      {"above double", 1_000, 2_001, 2_001},
+      {"from zero", 0, 5, 5},
+      {"to zero", 5, 0, 0},
+      {"still zero", 0, 0, 0}
+    ]
+
+    stored = for {path, ms, _, _} <- cases, do: {path, ms}
+    measured = for {path, _, ms, _} <- cases, do: {path, ms}
+    expected = Map.new(cases, fn {path, _, _, ms} -> {path, to_string(ms)} end)
+
+    for {scope, name} <- [
+          {:trusted, "durations"},
+          {{:branch, "topic"}, "branch:topic:durations"}
+        ] do
+      assert :ok = Store.record_durations(conn, suite, scope, stored)
+      assert :ok = Store.record_durations(conn, suite, scope, measured)
+      assert hash(conn, key(suite, name)) == expected
+    end
+  end
+
+  test "an outlier is gone after the next ordinary run", %{conn: conn, suite: suite} do
+    for {measured, stored} <- [{1_000, "1000"}, {9_000, "9000"}, {1_100, "1100"}] do
+      assert :ok = Store.record_durations(conn, suite, :trusted, [{"a", measured}])
+      assert hash(conn, key(suite, "durations")) == %{"a" => stored}
+    end
+  end
+
+  # As when the answer was lost and the command is sent again.
+  test "a measurement recorded twice is approached or kept, never passed", context do
+    %{conn: conn, suite: suite} = context
+    stored = [{"faster", 1_000}, {"slower", 1_000}, {"fixed", 278_000}, {"broken", 8_000}]
+    measured = [{"faster", 500}, {"slower", 2_000}, {"fixed", 8_000}, {"broken", 278_000}]
+    assert :ok = Store.record_durations(conn, suite, :trusted, stored)
+    assert :ok = Store.record_durations(conn, suite, :trusted, measured)
+    assert :ok = Store.record_durations(conn, suite, :trusted, measured)
+
+    assert hash(conn, key(suite, "durations")) ==
+             %{"faster" => "722", "slower" => "1555", "fixed" => "8000", "broken" => "278000"}
   end
 
   test "a branch keeps its own durations for 14 days", %{conn: conn, suite: suite} do

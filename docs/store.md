@@ -202,14 +202,25 @@ A lane marks its share done after the run, also when the share is empty.
 
 One call per durations hash. `KEYS` = the hash. `ARGV` = lifetime in
 seconds (`0` for none), then path and ms in pairs. The stored value moves
-a third of the way towards each new measurement.
+a third of the way towards each new measurement, which damps the noise
+between runs. A measurement of less than half or more than double the stored
+value replaces it, so that a file that was fixed is planned right in the next
+run: 278 seconds stored and 8 measured gives 8, not 188.
+
+A single disturbed run can therefore put an outlier into the history. Plans
+are then wrong for that file until the next run that writes the same hash,
+whose measurement normally replaces the outlier again. Moving by thirds would
+spread the same error over many runs. Failed files, among them those with a
+test that timed out, write no duration.
 
 ```lua
 for i = 2, #ARGV, 2 do
   local old = tonumber(redis.call('HGET', KEYS[1], ARGV[i]))
   local m = tonumber(ARGV[i + 1])
   local new = m
-  if old then new = math.floor(old + (m - old) / 3 + 0.5) end
+  if old and m * 2 >= old and m <= old * 2 then
+    new = math.floor(old + (m - old) / 3 + 0.5)
+  end
   redis.call('HSET', KEYS[1], ARGV[i], tostring(new))
 end
 if tonumber(ARGV[1]) > 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end

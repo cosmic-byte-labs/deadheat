@@ -59,7 +59,9 @@ defmodule Deadheat.Store do
     local old = tonumber(redis.call('HGET', KEYS[1], ARGV[i]))
     local m = tonumber(ARGV[i + 1])
     local new = m
-    if old then new = math.floor(old + (m - old) / 3 + 0.5) end
+    if old and m * 2 >= old and m <= old * 2 then
+      new = math.floor(old + (m - old) / 3 + 0.5)
+    end
     redis.call('HSET', KEYS[1], ARGV[i], tostring(new))
   end
   if tonumber(ARGV[1]) > 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
@@ -249,7 +251,11 @@ defmodule Deadheat.Store do
     end
   end
 
-  @doc "Moves the stored durations a third of the way towards the measured ones (in ms)."
+  @doc """
+  Moves the stored durations a third of the way towards the measured ones (in ms).
+
+  One measured at less than half or more than double its stored value replaces it.
+  """
   @spec record_durations(conn(), String.t(), :trusted | {:branch, String.t()}, [
           {Path.t(), non_neg_integer()}
         ]) :: :ok | {:error, reason()}
@@ -432,7 +438,8 @@ defmodule Deadheat.Store do
   #
   #   * a claim is given the same batch again.
   #   * a done that did apply is refused, so the batch is without history.
-  #   * durations move twice towards the same measurement.
+  #   * a duration moves a second third towards the same measurement, or already
+  #     equals it. It never passes it.
   #   * anything else has the same effect once or twice.
   defp request(conn, fun, deadline \\ nil) do
     result = guard_exit(fun)

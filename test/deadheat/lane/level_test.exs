@@ -25,6 +25,11 @@ defmodule Deadheat.Lane.LevelTest do
     assert Level.limit([], [9, 0], 9, 4) == 0
   end
 
+  test "a batch without a duration at the end is not left either" do
+    assert Level.limit([3, 0], [0, 0], 0, 4) == 2
+    assert Level.limit([0, 0], [9, 5], 5, 4) == 2
+  end
+
   test "a lane claims nothing when the others need all of the plan to catch up" do
     assert Level.limit([5, 4, 3], [100, 0], 100, 1) == 0
   end

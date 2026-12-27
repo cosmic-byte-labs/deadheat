@@ -33,6 +33,12 @@ defmodule Deadheat.Lane do
       the store. Until they have all returned the share counts as failed, so one
       that raises, exits or halts the VM fails the run. As under `mix test`, the
       callbacks after it do not run and the exit status is 1, unless it halted the VM.
+      When the lane has failed before, as when a test module never finished, they run
+      all the same. The share then stays failed and the lane reports its own error.
+
+    * A callback that is registered while tests run, in a test or in `setup_all`, is
+      not held back: ExUnit runs it at the end of that suite, before the outcome of
+      the share is stored. When there is a second suite it runs again after that.
 
     * ExUnit runs sync modules and async groups only after loading has ended.
       The planner puts files known to hold them in the fixed shares. Unknown
@@ -138,7 +144,10 @@ defmodule Deadheat.Lane do
     end)
   end
 
-  # Runs what the lanes that it was left to have not claimed by now.
+  # Runs what the lanes that it was left to have not claimed by now. A lane that left
+  # nothing has already been told that no batch is left.
+  defp run_rest(%{limit: batches, batches: batches}, result), do: {:ok, result}
+
   defp run_rest(lane, result) do
     case log_claim(lane, lane.batches, 0) do
       {:ok, {:batch, _, _} = batch} ->
@@ -169,16 +178,36 @@ defmodule Deadheat.Lane do
   # Records everything before the callbacks, as one that raises ends the lane.
   defp finish(tracker, result) do
     {callbacks, result} = Map.pop!(result, :after_suite)
-    finished = Tracker.finish(tracker)
-    run_callbacks(callbacks, result.stats)
-    confirmed = Tracker.confirm_share(tracker)
-    with :ok <- finished, :ok <- confirmed, do: {:ok, result}
+
+    case Tracker.finish(tracker) do
+      :ok ->
+        run_callbacks(callbacks, result.stats)
+        with :ok <- Tracker.confirm_share(tracker), do: {:ok, result}
+
+      error ->
+        run_callbacks_apart(callbacks, result.stats)
+        error
+    end
   end
 
   # In a linked task, as ExUnit runs them. In the lane's own process one that exits
   # with `:normal` would end the lane with status 0.
   defp run_callbacks(callbacks, stats) do
     fn -> Enum.each(callbacks, & &1.(stats)) end |> Task.async() |> Task.await(:infinity)
+  end
+
+  # For a lane that has failed already. One that raises is shown but does not end the
+  # lane, which would hide the lane's own error.
+  defp run_callbacks_apart(callbacks, stats) do
+    {_pid, ref} = spawn_monitor(fn -> run_callbacks(callbacks, stats) end)
+
+    receive do
+      {:DOWN, ^ref, _, _, :normal} ->
+        :ok
+
+      {:DOWN, ^ref, _, _, reason} ->
+        IO.puts(:stderr, "** (EXIT) " <> Exception.format_exit(reason))
+    end
   end
 
   @doc "Runs `paths` as a lane in static mode. Takes `:compiler_options` as `run_pull/3` does."

@@ -113,9 +113,10 @@ fn verify(run_key: &str, run: &Run) -> Result<String, Error> {
                    all jobs must be run again.\n";
     }
     if failed_shares > 0 {
-        report += "\nA fixed share fails when its tests do, or when an ExUnit.after_suite callback \
-                   of its lane\ndoes not return; see the log of the lane. A lane that is run again \
-                   runs its fixed share and\nthe callbacks again, but not its batches.\n";
+        report += "\nA fixed share fails when its tests do, when an ExUnit.after_suite callback of \
+                   its lane does\nnot return, or when a test module of its lane never finished; \
+                   see the log of the lane. A\nlane that is run again runs its fixed share and \
+                   the callbacks again, but not its batches.\n";
     }
     if missing_batches + missing_shares > 0 {
         report += "\nWork is not done. If check ran before all lanes had ended, they may still be \
@@ -217,9 +218,9 @@ will not run its batches again, because they are already claimed: all jobs must 
   the fixed share of lane 1, failed:
     test/c_test.exs
 
-A fixed share fails when its tests do, or when an ExUnit.after_suite callback of its lane
-does not return; see the log of the lane. A lane that is run again runs its fixed share and
-the callbacks again, but not its batches."
+A fixed share fails when its tests do, when an ExUnit.after_suite callback of its lane does
+not return, or when a test module of its lane never finished; see the log of the lane. A
+lane that is run again runs its fixed share and the callbacks again, but not its batches."
         );
     }
 

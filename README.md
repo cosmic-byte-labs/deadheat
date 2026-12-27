@@ -72,7 +72,10 @@ suite in the same VM. The log then has two ExUnit summaries, and a formatter tha
 writes a report file may keep only the second. `ExUnit.after_suite/1` callbacks
 run once, after both, when the lane has recorded what its tests did. If one raises,
 the lane fails as under `mix test`, and the completeness check reports the lane's
-fixed share as failed.
+fixed share as failed. This holds for callbacks registered in the test helper or
+while a test file loads. One that a test or `setup_all` registers runs at the end of
+that suite, before the lane has recorded its fixed share, and again after a second
+suite.
 
 ## Milestones
 

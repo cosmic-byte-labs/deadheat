@@ -156,6 +156,18 @@ defmodule Deadheat.Lane.TrackerTest do
     assert Tracker.finish(tracker) == {:error, {:unfinished, [{:batch, 0}]}}
   end
 
+  test "a share that passed stays failed when a batch never finished", context do
+    %{tracker: tracker, conn: conn, run_key: run_key} = context
+    Tracker.loaded(tracker, {:share, 1}, [])
+    load(tracker, 0, "a", A)
+    Tracker.module_started(tracker, A, 0)
+
+    error = {:error, {:unfinished, [{:batch, 0}]}}
+    assert Tracker.finish(tracker) == error
+    assert Tracker.confirm_share(tracker) == error
+    assert hash(conn, key(run_key, "done")) == %{"s1" => "failed"}
+  end
+
   test "reports a lost store to a lane waiting for demand", context do
     %{tracker: tracker, store: store} = context
     load(tracker, 0, "a", A)

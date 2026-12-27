@@ -83,14 +83,18 @@ pub fn tls_failure(error: &redis::RedisError) -> Option<String> {
     let Some(io_error) = inner.downcast_ref::<io::Error>() else {
         // These come before connecting. Others are answers of the store, such as a
         // refused login.
-        return if inner.is::<InvalidDnsNameError>() {
-            Some("no certificate can be valid for this host name".to_string())
-        } else if inner.is::<rustls::Error>() || error.kind() == ErrorKind::Io {
-            Some(format!(
-                "the certificates that this machine trusts cannot be read: {inner}"
-            ))
-        } else {
-            None
+        let unreadable = "the certificates that this machine trusts cannot be read";
+        return match inner.downcast_ref() {
+            // One of this machine's. The server's is refused in an `io::Error`.
+            Some(rustls::Error::InvalidCertificate(reason)) => {
+                Some(format!("{unreadable}: {reason}"))
+            }
+            Some(other) => Some(other.to_string()),
+            None if inner.is::<InvalidDnsNameError>() => {
+                Some("no certificate can be valid for this host name".to_string())
+            }
+            None if error.kind() == ErrorKind::Io => Some(format!("{unreadable}: {inner}")),
+            None => None,
         };
     };
     // Without a TLS error inside, the network failed.
@@ -143,6 +147,17 @@ fn answer(error: redis::RedisError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blames_the_trusted_certificates_only_for_their_own_errors() {
+        let reason = |error: rustls::Error| tls_failure(&error.into()).unwrap();
+        let unreadable = "the certificates that this machine trusts cannot be read";
+        let certificate = reason(CertificateError::BadEncoding.into());
+        assert!(certificate.starts_with(unreadable), "{certificate}");
+
+        let other = rustls::Error::FailedToGetCurrentTime;
+        assert_eq!(reason(other.clone()), other.to_string());
+    }
 
     /// What real servers answered to EXEC when the commands before it had been
     /// queued: Redis 7.2.17 and 8.12.2, Valkey 7.2.17 and 8.1.13. The four

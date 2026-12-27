@@ -56,6 +56,7 @@ defmodule Deadheat.LanesTest do
   @same_name_a "test/same_name_a.exs"
   @same_name_b "test/same_name_b.exs"
   @registers_callback "test/registers_callback.exs"
+  @killed "test/killed.exs"
 
   # One line for each run of each module in the fixture project.
   @every_run ~w[
@@ -432,6 +433,31 @@ defmodule Deadheat.LanesTest do
       assert set(conn, key(suite, "branch:main:failed")) == [@failing]
     end
 
+    test "a module that never finishes fails the lane, whatever the callbacks do", context do
+      %{conn: conn, run_key: run_key} = context
+      files = [@killed, @plain_b, @grouped]
+
+      for how <- [nil, "raise", "exit normally"] do
+        for name <- ~w(meta plan shares next holders done),
+            do: Redix.command!(conn, ["DEL", key(run_key, name)])
+
+        Seed.run(conn, run_key, batches: [[@killed], [@plain_b]], shares: [[@grouped]])
+        env = %{"DEADHEAT_BRANCH" => "main", "SUITE_CALLBACK" => how}
+        assert [{output, 1}] = run_lanes(context, 1, env, files)
+        assert output =~ "callback before the failing one"
+        assert output =~ "after_suite: " == (how == nil)
+
+        assert output =~ "an exception was raised:\n    ** (RuntimeError) residue" ==
+                 (how == "raise")
+
+        assert output =~
+                 "deadheat: lane 1 failed: the suite ended before every test module had " <>
+                   "finished: batch 0"
+
+        assert hash(conn, key(run_key, "done")) == %{"b1" => "passed", "s1" => "failed"}
+      end
+    end
+
     test "DEADHEAT_DEBUG prints each claim", context do
       %{conn: conn, run_key: run_key} = context
       Seed.run(conn, run_key, batches: [[@plain_a, @plain_b]], shares: [[]])
@@ -441,7 +467,7 @@ defmodule Deadheat.LanesTest do
       ending = ~S"waited \d+ ms, \d+ active tasks on \d+ schedulers\n"
       start = ~S"deadheat: lane 1 at \d+\.\d s: "
       assert output =~ ~r/#{start}claimed batch 0, files: 2, predicted 1000 ms, #{ending}/
-      assert output =~ ~r/#{start}no batch left, #{ending}/
+      assert [_] = Regex.scan(~r/#{start}no batch left, #{ending}/, output)
     end
 
     test "a lane that finds other files than were planned claims nothing", context do

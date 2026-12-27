@@ -30,9 +30,9 @@ defmodule Deadheat.Lane.Level do
   def limit(batches, shares, own_share, max_cases) do
     to_leave = max_cases * Enum.sum_by(shares, &max(own_share - &1, 0))
 
-    batches
-    |> Enum.reverse()
-    |> Enum.scan(&+/2)
-    |> Enum.count(&(&1 > to_leave))
+    # Without this, batches of 0 ms at the end would be left although nothing is.
+    if to_leave == 0,
+      do: length(batches),
+      else: batches |> Enum.reverse() |> Enum.scan(&+/2) |> Enum.count(&(&1 > to_leave))
   end
 end

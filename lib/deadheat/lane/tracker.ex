@@ -11,8 +11,8 @@ defmodule Deadheat.Lane.Tracker do
       finishes, also while the lane itself is blocked waiting for the suite;
     * marks the share, which passes only once the `after_suite` callbacks have run.
 
-  Once the store fails it writes nothing more and answers every question with
-  that error.
+  Once the store or `finish/1` fails it writes nothing more and answers every
+  question with that error.
   """
 
   use GenServer
@@ -115,8 +115,9 @@ defmodule Deadheat.Lane.Tracker do
   their history as passed.
 
   Fails when a unit still has unfinished modules, which happens when a module's
-  process was killed. Fails without marking the rest when ExUnit ran modules
-  whose registration was not seen, as it could then not tell which never ran.
+  process was killed. The share then stays failed, also when it passed itself.
+  Fails without marking the rest when ExUnit ran modules whose registration was
+  not seen, as it could then not tell which never ran.
   """
   @spec finish(pid()) :: :ok | {:error, error()}
   def finish(tracker), do: GenServer.call(tracker, :finish, :infinity)
@@ -174,16 +175,9 @@ defmodule Deadheat.Lane.Tracker do
     state =
       if state.error == nil and Progress.missed_registration?(state.progress),
         do: %{state | error: :missed_registration},
-        else: settle(state, Progress.ended_units(state.progress))
+        else: state |> settle(Progress.ended_units(state.progress)) |> refuse_unfinished()
 
-    reply =
-      cond do
-        state.error -> {:error, state.error}
-        state.progress.units != %{} -> {:error, {:unfinished, Map.keys(state.progress.units)}}
-        true -> :ok
-      end
-
-    {:reply, reply, state}
+    {:reply, if(state.error, do: {:error, state.error}, else: :ok), state}
   end
 
   def handle_call(:confirm_share, _from, %{store: store, config: config} = state) do
@@ -196,6 +190,11 @@ defmodule Deadheat.Lane.Tracker do
 
     {:reply, reply, state}
   end
+
+  defp refuse_unfinished(%{error: nil, progress: %{units: units}} = state) when units != %{},
+    do: %{state | error: {:unfinished, Map.keys(units)}}
+
+  defp refuse_unfinished(state), do: state
 
   # Refused when the lane is run again and its share passed before.
   defp confirm(store, %{lane: lane} = config) do

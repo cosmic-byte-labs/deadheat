@@ -211,6 +211,10 @@ report finished work as not done. The marker does not tell this from a failed
 test; the log of the lane does. The files that passed are not added to the
 branch's failed set, and their durations count.
 
+When a test module of the lane never finished, because its process was killed,
+the lane leaves the module's batch or share unmarked and fails. The callbacks
+still run, but step 3 is left out: a share that passed itself stays `failed`.
+
 ### Record durations
 
 One call per durations hash. `KEYS` = the hash. `ARGV` = lifetime in

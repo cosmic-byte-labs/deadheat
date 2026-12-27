@@ -12,13 +12,14 @@ defmodule Deadheat.Lane.Level do
   files. The first lane stops claiming when no more than that is left.
 
   This assumes that the other lanes are as fast as this one and run as many files
-  at a time. When they are not, they are still at it when this lane has run its
-  share. It then claims again, so stopping never leaves a batch behind.
+  at a time. When they are slower they end later than this lane, which does not
+  claim again after its share. A lane with the lightest share has no limit, so all
+  batches are claimed as long as one such lane gets to the end of the queue.
   """
 
   @doc """
   The number of batches to stop at: the lane claims none with this index or a
-  higher one before it has run its share.
+  higher one.
 
   `batches` are the predicted durations in claim order and `shares` those of all
   shares, in ms. A lane runs `max_cases` files of a batch at a time but only one

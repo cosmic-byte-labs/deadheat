@@ -66,10 +66,10 @@ defmodule Mix.Tasks.Deadheat.Test do
   lane that hoards claims many batches with short waits. Waits of 10 seconds with
   more active tasks than schedulers mean that something never stops working.
 
-  A lane whose fixed share is heavier than others may print "left the rest until
-  its share has run". It stops claiming so that all lanes end together, runs its
-  share and claims again. When batches are left by then, it runs them as a second
-  suite with a summary of its own.
+  A lane whose fixed share is heavier than others may print "left the rest to the
+  other lanes". It stops claiming so that all lanes end together, runs its share and
+  ends. It does not come back for the batches it left, so when it runs without the
+  other lanes, those batches do not run and `deadheat check` fails.
   """
 
   use Mix.Task

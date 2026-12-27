@@ -28,8 +28,8 @@ Status: early. The ExUnit adapter and a local file counter come first.
 5. **A lane with more fixed work pulls less.** Sync files cannot be pulled, so
    each lane gets a fixed share of them. A lane whose share is heavier than the
    others' stops claiming early and leaves them enough work to end when it does.
-   After its share it claims again, so nothing is left behind when the other
-   lanes are slow or gone.
+   It does not come back for the batches it left. If the other lanes never get to
+   them, the completeness check fails the run and names them.
 
 For a 10-lane suite of about 11,000 files with even fixed shares this is roughly
 80 claims per run.
@@ -40,7 +40,7 @@ For a 10-lane suite of about 11,000 files with even fixed shares this is roughly
   of the batch list. A lane that built a different list lands on its own
   counter instead of silently running the wrong files.
 - **Completeness check.** Each batch is marked done. A final step fails the
-  run if any batch was claimed but never finished, and names it.
+  run if any batch was never claimed or never finished, and names it.
 - **Replay.** Claims belong to a lane, not a machine. Restarting a lane reruns
   exactly the batches it claimed and never touches the counter.
 - **One mode per run.** Whether a run pulls or falls back to a static split is
@@ -67,15 +67,13 @@ is read from the formatter's `module_started` and `module_finished` events.
 Sync modules and async groups only run once loading has finished, so they are
 planned statically at first.
 
-A lane that claims again after its fixed share runs those files as a second
-suite in the same VM. The log then has two ExUnit summaries, and a formatter that
-writes a report file may keep only the second. `ExUnit.after_suite/1` callbacks
-run once, after both, when the lane has recorded what its tests did. If one raises,
-the lane fails as under `mix test`, and the completeness check reports the lane's
-fixed share as failed. This holds for callbacks registered in the test helper or
-while a test file loads. One that a test or `setup_all` registers runs at the end of
-that suite, before the lane has recorded its fixed share, and again after a second
-suite.
+A lane runs one ExUnit suite: the batches it claims, then its fixed share. So its
+log has one summary, and a formatter that writes a report file covers the whole
+lane. `ExUnit.after_suite/1` callbacks run when the lane has recorded what its tests
+did. If one raises, the lane fails as under `mix test`, and the completeness check
+reports the lane's fixed share as failed. This holds for callbacks registered in the
+test helper or while a test file loads. One that a test or `setup_all` registers runs
+at the end of the suite, before the lane has recorded its fixed share.
 
 ## Milestones
 

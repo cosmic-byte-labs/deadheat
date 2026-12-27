@@ -91,9 +91,9 @@ file, and when a listed file does not exist. Patterns follow Elixir's
 ### Claim
 
 `KEYS` = `R:plan`, `R:next`, `R:holders`. `ARGV` = lane, lifetime in
-seconds, limit, claim. The limit is the `batches` count from `R:meta`, or less
-while the lane has yet to run its share (see "Level lanes"). Answers `{"finished"}`,
-`{"batch", index, json}` or `{"gone"}`.
+seconds, limit, claim. The limit is the `batches` count from `R:meta`, or less for
+a lane with a heavier share than others (see "Level lanes"). Answers
+`{"finished"}`, `{"batch", index, json}` or `{"gone"}`.
 
 The claim is `claim:` and a random ID, new for each claim and the same when
 a claim is sent again. The same claim always gets the same batch. A lane that
@@ -147,19 +147,19 @@ stops claiming when no more than that is left, and runs its share for 231
 seconds. The others take 166 seconds for the rest of the queue and 65 for their
 shares.
 
-A lane claims in this order:
-
-1. with its limit, until the answer is `finished`;
-2. after it has run its share, with the `batches` count as limit, until the
-   answer is `finished` again. Only then does the lane end.
-
-So no batch waits for a certain lane. When the others are slow, late or dead,
-the queue is still not empty when the heavy lane has run its share, and it
-takes the rest. A batch that a dead lane had already claimed stays lost, as
-leases are not built.
+A lane claims with its limit until the answer is `finished`, runs its share and
+ends. It does not come back for the batches it left, however slow the others are.
 
 The lane with the lightest share never stops early, and nor does any lane when
-all shares weigh the same, as on a first run where no kinds are known.
+all shares weigh the same, as on a first run where no kinds are known. So every
+batch is claimed as long as one lane without a limit gets to the end of the queue.
+When none does, because it died, never started or was left out on purpose, the
+batches that the heavier lanes left stay unclaimed and `deadheat check` fails.
+
+Running a lane without a limit again, with the same run key, then claims them.
+Running a heavier lane again does not: its limit is the same as before. A batch
+that a dead lane had already claimed stays lost, as leases are not built, and
+takes a new run.
 
 What the rule does not see: lanes of different speed or `max_cases`, async
 groups that run at the same time (the share is then lighter than predicted),
@@ -261,7 +261,8 @@ modules has failed or one of its tests is failed or invalid.
 `deadheat check` reads `R:meta`, `R:plan`, `R:shares`, `R:holders` and
 `R:done`. It passes when `b0` to `b<batches-1>` and `s1` to `s<lanes>` are
 all `passed` in `R:done`. Otherwise it fails and names what is missing or
-failed, with its files and the lane that holds it, if any.
+failed, with its files and the lane that holds it, if any. A batch that no lane
+holds was left to a lane that did not finish (see "Level lanes").
 
 A `failed` batch fails the check because a lane that is run again does not
 run its batches again: they are already claimed, and replay is not built.

@@ -78,7 +78,7 @@ defmodule Deadheat.StoreTest do
     assert Store.claim(conn, run_key, 1, 0) == {:ok, :finished}
     assert Store.claim(conn, run_key, 1, 1) == {:ok, @batch_0}
     assert Store.claim(conn, run_key, 1, 1) == {:ok, :finished}
-    assert Store.claim(conn, run_key, 1, 2) == {:ok, @batch_1}
+    assert Store.claim(conn, run_key, 2, 2) == {:ok, @batch_1}
   end
 
   test "hands out each batch once, in order", %{conn: conn, run_key: run_key} do

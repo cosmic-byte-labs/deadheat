@@ -16,29 +16,28 @@ defmodule Deadheat.Lane do
   the suite to end.
 
   A lane whose fixed share is heavier than those of others stops claiming early,
-  so that all lanes end together: see `Deadheat.Lane.Level`. Once it has run its
-  share it claims whatever the other lanes have not. ExUnit takes no more files
-  by then, so the lane runs those as a second suite. No lane ends while there is
-  a batch to claim.
+  so that all lanes end together: see `Deadheat.Lane.Level`. It then runs its
+  share and ends. ExUnit takes no more files by then, so the lane does not come
+  back for the batches it left: the other lanes run them.
 
   In static mode the lane loads the files it is given and uses no store.
 
   ## Limits
 
-    * A second suite prints a summary of its own, and a formatter that writes a
-      report to a file may replace the report of the first. `ExUnit.after_suite/1`
-      callbacks run once, at the very end, with the results of both.
+    * Batches that a lane left stay undone when no other lane comes to claim them.
+      `deadheat check` then fails the run and names them.
 
-    * Those callbacks run when the outcome of every batch and of the share is in
-      the store. Until they have all returned the share counts as failed, so one
-      that raises, exits or halts the VM fails the run. As under `mix test`, the
-      callbacks after it do not run and the exit status is 1, unless it halted the VM.
-      When the lane has failed before, as when a test module never finished, they run
-      all the same. The share then stays failed and the lane reports its own error.
+    * `ExUnit.after_suite/1` callbacks run when the outcome of every batch and of
+      the share is in the store. Until they have all returned the share counts as
+      failed, so one that raises, exits or halts the VM fails the run. As under
+      `mix test`, the callbacks after it do not run and the exit status is 1, unless
+      it halted the VM. When the lane has failed before, as when a test module never
+      finished, they run all the same. The share then stays failed and the lane
+      reports its own error.
 
     * A callback that is registered while tests run, in a test or in `setup_all`, is
-      not held back: ExUnit runs it at the end of that suite, before the outcome of
-      the share is stored. When there is a second suite it runs again after that.
+      not held back: ExUnit runs it at the end of the suite, before the outcome of
+      the share is stored.
 
     * ExUnit runs sync modules and async groups only after loading has ended.
       The planner puts files known to hold them in the fixed shares. Unknown
@@ -117,53 +116,31 @@ defmodule Deadheat.Lane do
         max_cases = Keyword.fetch!(configuration, :max_cases)
         strict? = Keyword.get(opts, :warnings_as_errors, false)
         root = File.cwd!()
+        limit = Level.limit(predictions, shares_ms, share.predicted_ms, max_cases)
 
         lane = %{
-          opts: opts,
-          claim: &claim(store, config, &1),
+          claim: fn -> Store.claim(store, config.run_key, config.lane, limit) end,
           await_demand: fn -> Tracker.await_demand(tracker) end,
           load: &load_unit(tracker, strict?, &1, &2, root),
           log: log,
-          batches: meta.batches,
-          limit: Level.limit(predictions, shares_ms, share.predicted_ms, max_cases)
+          limited?: limit < meta.batches
         }
 
-        with {:ok, result} <- run_share(lane, {:share, config.lane}, share.files),
-             {:ok, result} <- run_rest(lane, result),
-             do: finish(tracker, result)
+        load = fn -> load_all(lane, {:share, config.lane}, share.files) end
+        with {:ok, result} <- run_holding_callbacks(opts, load), do: finish(tracker, result)
       end
 
     format_error(result)
   end
 
-  # Runs the share, and before it the batches up to the lane's limit.
-  defp run_share(lane, unit, files) do
-    run_holding_callbacks(lane.opts, fn ->
-      with {:ok, warned?} <- lane.load.(unit, files),
-           do: pull(lane, lane.limit, count(0, files, warned?))
-    end)
+  # The share is loaded first, but ExUnit holds its files back until loading ends.
+  defp load_all(lane, share, files) do
+    with {:ok, warned?} <- lane.load.(share, files),
+         do: pull(lane, count(files, warned?))
   end
 
-  # Runs what the lanes that it was left to have not claimed by now. A lane that left
-  # nothing has already been told that no batch is left.
-  defp run_rest(%{limit: batches, batches: batches}, result), do: {:ok, result}
-
-  defp run_rest(lane, result) do
-    case log_claim(lane, lane.batches, 0) do
-      {:ok, {:batch, _, _} = batch} ->
-        load = fn -> load_batch(lane, lane.batches, batch, count(0, [], false)) end
-        with {:ok, rest} <- run_holding_callbacks(lane.opts, load), do: {:ok, add(result, rest)}
-
-      {:ok, :finished} ->
-        {:ok, result}
-
-      error ->
-        error
-    end
-  end
-
-  # Runs a suite without its `after_suite` callbacks and returns them. They may stop
-  # what the tests of a second suite need. Test files can register some too, so they
+  # Runs the suite without its `after_suite` callbacks and returns them, as the lane
+  # has yet to record what the tests did. Test files can register some too, so they
   # are taken when all files are loaded, which is before ExUnit looks for them.
   defp run_holding_callbacks(opts, load) do
     run_suite(opts, fn ->
@@ -217,13 +194,13 @@ defmodule Deadheat.Lane do
 
     load = fn ->
       with {:ok, _files, warned?} <- Loader.load(paths, root),
-           do: {:ok, count(0, paths, warned?)}
+           do: {:ok, count(paths, warned?)}
     end
 
     opts |> run_suite(load) |> format_error()
   end
 
-  # Runs a suite while `load` adds files to it. `load` must not depend on the
+  # Runs the suite while `load` adds files to it. `load` must not depend on the
   # working directory, which tests may change in the meantime.
   defp run_suite(opts, load) do
     ExUnit.configure(max_failures: :infinity)
@@ -245,35 +222,24 @@ defmodule Deadheat.Lane do
     end
   end
 
-  defp pull(lane, limit, counts) do
+  defp pull(lane, counts) do
     asked = now()
 
     with :ok <- lane.await_demand.(),
-         {:ok, {:batch, _, _} = batch} <- log_claim(lane, limit, now() - asked) do
-      load_batch(lane, limit, batch, counts)
+         {:ok, {:batch, index, %{files: files}}} <- log_claim(lane, now() - asked),
+         {:ok, warned?} <- lane.load.({:batch, index}, files) do
+      pull(lane, %{
+        batches: counts.batches + 1,
+        files: counts.files + length(files),
+        warnings?: counts.warnings? or warned?
+      })
     else
       {:ok, :finished} -> {:ok, counts}
       error -> error
     end
   end
 
-  defp load_batch(lane, limit, {:batch, index, %{files: files}}, counts) do
-    with {:ok, warned?} <- lane.load.({:batch, index}, files),
-         do: pull(lane, limit, add(counts, count(1, files, warned?)))
-  end
-
-  defp count(batches, files, warned?),
-    do: %{batches: batches, files: length(files), warnings?: warned?}
-
-  # Adds up counts, and the stats of two suites. The last callback runs first.
-  defp add(a, b) do
-    Map.merge(a, b, fn
-      :stats, a, b -> add(a, b)
-      :warnings?, a, b -> a or b
-      :after_suite, a, b -> b ++ a
-      _, a, b -> a + b
-    end)
-  end
+  defp count(files, warned?), do: %{batches: 0, files: length(files), warnings?: warned?}
 
   defp load_unit(tracker, strict?, unit, paths, root) do
     with {:ok, files, warned?} <- Loader.load(paths, root) do
@@ -282,12 +248,10 @@ defmodule Deadheat.Lane do
     end
   end
 
-  defp claim(store, config, limit), do: Store.claim(store, config.run_key, config.lane, limit)
-
-  defp log_claim(lane, limit, waited) do
+  defp log_claim(lane, waited) do
     active = :erlang.statistics(:total_active_tasks)
-    answer = lane.claim.(limit)
-    lane.log.(describe_claim(answer, limit < lane.batches), waited, active)
+    answer = lane.claim.()
+    lane.log.(describe_claim(answer, lane.limited?), waited, active)
     answer
   end
 
@@ -313,7 +277,7 @@ defmodule Deadheat.Lane do
   defp describe_claim({:ok, {:batch, index, %{files: files, predicted_ms: ms}}}, _limited?),
     do: "claimed batch #{index}, files: #{length(files)}, predicted #{ms} ms"
 
-  defp describe_claim({:ok, :finished}, true), do: "left the rest until its share has run"
+  defp describe_claim({:ok, :finished}, true), do: "left the rest to the other lanes"
   defp describe_claim({:ok, :finished}, false), do: "no batch left"
   defp describe_claim({:error, _reason}, _limited?), do: "the claim failed"
 

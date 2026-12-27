@@ -314,7 +314,7 @@ defmodule Deadheat.LanesTest do
 
       [{first, _} | _] = lanes
       # 2 other lanes x 6 s x 2 files at a time are 24 naps of 1 s.
-      assert first =~ "left the rest until its share has run"
+      assert first =~ "left the rest to the other lanes"
       held = conn |> holders(run_key) |> Map.values() |> Enum.frequencies()
       assert held["1"] in 1..12
 
@@ -331,43 +331,50 @@ defmodule Deadheat.LanesTest do
       assert conn |> hash(key(run_key, "done")) |> map_size() == 36 + 3
     end
 
-    test "a lane runs what it left to others when they never claim it", context do
-      %{conn: conn, suite: suite, run_key: run_key} = context
-      batches = [[@plain_a], [@failing], [@two_modules]]
+    test "a lane does not come back for the batches it left, another lane runs them", context do
+      %{conn: conn, run_key: run_key} = context
+      batches = [[@plain_a], [@two_modules], [@plain_b]]
+      # Lane 2 has 2 s to fill, which takes the last two batches of 1 s each.
+      Seed.run(conn, run_key, batches: batches, shares: [[@sync], []], shares_ms: [2000, 0])
 
-      # Lane 1 leaves all batches to lane 2, which never starts.
-      Seed.run(conn, run_key, batches: batches, shares: [[@sync], []], shares_ms: [60_000, 0])
+      env = %{"DEADHEAT_BRANCH" => "main", "DEADHEAT_LANES" => "2", "DEADHEAT_DEBUG" => "1"}
+      args = ["--max-cases", "1", @sync | List.flatten(batches)]
 
-      env = %{"DEADHEAT_BRANCH" => "main", "DEADHEAT_LANES" => "2", "SUITE_FAIL" => "1"}
-      args = [@sync | List.flatten(batches)]
-      assert [{output, 2}] = run_lanes(context, 1, env, args)
-      assert output =~ "deadheat: lane 1/2 (pull) ran 3 batches, 4 files"
-      # The callback of the test helper: once, for both suites.
-      assert [_, "6 tests, 1 failed\n" <> _] = String.split(output, "after_suite: ")
+      # Lane 2 has not started when lane 1 ends, nor when lane 1 is run again.
+      for claims <- [
+            ["claimed batch 0", "left the rest to the other lanes"],
+            ["left the rest to the other lanes"]
+          ] do
+        assert {output, 0} = run_lane(context, 1, env, args)
+        assert claims(output) == claims
+        assert [_] = Regex.scan(~r/^Finished in /m, output)
+        assert [_] = Regex.scan(~r/^after_suite: /m, output)
+        assert holders(conn, run_key) == %{"0" => "1"}
+        assert hash(conn, key(run_key, "done")) == %{"b0" => "passed", "s1" => "passed"}
+      end
 
-      assert ["Suite.SyncTest" | rest] = runs(context)
-      assert length(rest) == 4
+      assert {output, 0} = run_lane(context, 2, env, args)
+      assert claims(output) == ["claimed batch 1", "claimed batch 2", "no batch left"]
+      assert holders(conn, run_key) == %{"0" => "1", "1" => "2", "2" => "2"}
 
-      assert hash(conn, key(run_key, "done")) ==
-               %{"b0" => "passed", "b1" => "failed", "b2" => "passed", "s1" => "passed"}
-
-      assert set(conn, key(suite, "branch:main:failed")) == [@failing]
-
-      assert Enum.sort(Map.keys(hash(conn, key(suite, "durations")))) ==
-               Enum.sort([@plain_a, @sync, @two_modules])
+      # All that `deadheat check` asks for.
+      done = Map.new(~w(b0 b1 b2 s1 s2), &{&1, "passed"})
+      assert hash(conn, key(run_key, "done")) == done
     end
 
-    test "callbacks that test files register wait for the second suite too", context do
+    test "callbacks that test files register wait until the lane's work is recorded", context do
       %{conn: conn, run_key: run_key} = context
-      shares = [[@registers_callback], []]
-      Seed.run(conn, run_key, batches: [[@plain_b]], shares: shares, shares_ms: [60_000, 0])
+      Seed.run(conn, run_key, batches: [[@plain_b]], shares: [[@registers_callback]])
+      files = [@registers_callback, @plain_b]
 
-      env = %{"DEADHEAT_BRANCH" => "main", "DEADHEAT_LANES" => "2"}
-      assert [{output, 0}] = run_lanes(context, 1, env, [@registers_callback, @plain_b])
-      assert runs(context) == ["Suite.RegistersCallbackTest", "Suite.PlainBTest"]
+      env = %{"DEADHEAT_BRANCH" => "main", "SUITE_FILE_CALLBACK" => "raise"}
+      assert [{output, 1}] = run_lanes(context, 1, env, files)
+      assert output =~ "** (RuntimeError) raised in a test file"
+      assert hash(conn, key(run_key, "done")) == %{"b0" => "passed", "s1" => "failed"}
 
+      assert [{output, 0}] = run_lanes(context, 1, %{"DEADHEAT_BRANCH" => "main"}, files)
       # Last registered, first run.
-      assert [_, "3 tests\ncallback before" <> _] = String.split(output, "from a test file: ")
+      assert [_, "1 tests\ncallback before" <> _] = String.split(output, "from a test file: ")
       assert hash(conn, key(run_key, "done")) == %{"b0" => "passed", "s1" => "passed"}
     end
 
@@ -621,11 +628,19 @@ defmodule Deadheat.LanesTest do
 
   # Runs the lanes at the same time and returns their output and exit status.
   defp run_lanes(context, count, env, args \\ [], project \\ @project) do
+    env = Map.merge(%{"DEADHEAT_LANES" => to_string(count)}, env)
+
+    1..count
+    |> Enum.map(&Task.async(fn -> run_lane(context, &1, env, args, project) end))
+    |> Task.await_many(120_000)
+  end
+
+  defp run_lane(context, lane, env, args, project \\ @project) do
     env =
       Map.merge(
         %{
           "DEADHEAT_MODE" => "pull",
-          "DEADHEAT_LANES" => to_string(count),
+          "DEADHEAT_LANE" => to_string(lane),
           "DEADHEAT_REDIS_URL" => System.get_env("DEADHEAT_TEST_REDIS_URL"),
           "DEADHEAT_RUN_KEY" => context[:run_key],
           "DEADHEAT_SUITE" => context[:suite],
@@ -634,13 +649,14 @@ defmodule Deadheat.LanesTest do
         env
       )
 
-    1..count
-    |> Enum.map(fn lane ->
-      Task.async(fn ->
-        mix(["deadheat.test" | args], Map.put(env, "DEADHEAT_LANE", to_string(lane)), project)
-      end)
-    end)
-    |> Task.await_many(120_000)
+    mix(["deadheat.test" | args], env, project)
+  end
+
+  # What each line of DEADHEAT_DEBUG says about the claim.
+  defp claims(output) do
+    ~r/deadheat: lane \d+ at [\d.]+ s: ([^,]+),/
+    |> Regex.scan(output, capture: :all_but_first)
+    |> List.flatten()
   end
 
   # `nil` unsets a variable, so nothing leaks in from the machine running this.

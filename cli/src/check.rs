@@ -53,7 +53,7 @@ fn verify(run_key: &str, run: &Run) -> Result<String, Error> {
     }
 
     let (mut failed, mut missing) = (String::new(), String::new());
-    let (mut failed_batches, mut missing_batches) = (0, 0);
+    let (mut failed_batches, mut missing_batches, mut unclaimed) = (0, 0, false);
     let (mut failed_shares, mut missing_shares) = (0, 0);
 
     for (index, json) in run.plan.iter().enumerate() {
@@ -73,6 +73,7 @@ fn verify(run_key: &str, run: &Run) -> Result<String, Error> {
             );
         } else {
             missing_batches += 1;
+            unclaimed |= holder.is_none();
             let state = match holder {
                 Some(lane) => format!("claimed by lane {lane} but never finished"),
                 None => "never claimed by any lane".to_string(),
@@ -123,6 +124,11 @@ fn verify(run_key: &str, run: &Run) -> Result<String, Error> {
                    running.\nOtherwise a lane crashed, timed out, was cancelled or never started; \
                    see its log. A batch\nthat a lane has claimed is not run again when only that \
                    lane is run again: all jobs must\nbe run again.\n";
+    }
+    if unclaimed {
+        report += "\nA batch that no lane has claimed runs when the lanes whose fixed share never \
+                   finished are\nrun again. A lane with a heavier fixed share than others leaves \
+                   batches to them and does\nnot come back for those.\n";
     }
     Err(Error::Failed(report.trim_end().to_string()))
 }
@@ -254,7 +260,11 @@ lane that is run again runs its fixed share and the callbacks again, but not its
 Work is not done. If check ran before all lanes had ended, they may still be running.
 Otherwise a lane crashed, timed out, was cancelled or never started; see its log. A batch
 that a lane has claimed is not run again when only that lane is run again: all jobs must
-be run again."
+be run again.
+
+A batch that no lane has claimed runs when the lanes whose fixed share never finished are
+run again. A lane with a heavier fixed share than others leaves batches to them and does
+not come back for those."
         );
     }
 

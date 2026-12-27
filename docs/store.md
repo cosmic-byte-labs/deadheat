@@ -1,4 +1,4 @@
-# Store layout, version 1
+# Store layout, version 2
 
 This is the contract between the two halves of Deadheat:
 
@@ -8,11 +8,17 @@ This is the contract between the two halves of Deadheat:
 They share nothing but the data described here. Change this file and the
 layout version together.
 
+Version 2 added pieces of split files to the shares. A lane or check of version 1
+would ignore them, and the run would pass without their tests. So each side refuses
+a run of the other version, and start, the lanes and check must be updated together.
+The history keys of version 1 are still valid.
+
 ## Proof-of-concept scope
 
 Built: the planner, `deadheat start`, `deadheat check`, the lane run on
 ExUnit with pulled async files and fixed shares, durations and failures
-written back, failures first, the static fallback.
+written back, long sync files split by test, failures first, the static
+fallback.
 
 Not built yet: leases and re-claiming from lost lanes, replay on a
 restarted lane, the stop rule, the gate, the setup task, Redis Cluster
@@ -40,14 +46,25 @@ All durations are whole milliseconds, stored as decimal strings.
 | `S:durations` | Hash | path → ms. Written by runs on the trusted branch | None |
 | `S:kinds` | Hash | path → `async`, `sync` or `grouped`. Written by every run | None |
 | `S:branch:<branch>:durations` | Hash | path → ms. Written by runs on any other branch | 14 days, reset on each write |
-| `S:branch:<branch>:failed` | Set | paths that failed when this branch last ran them | 14 days, reset on each write |
+| `S:branch:<branch>:failed` | Set | paths that failed when this branch last ran them whole | 14 days, reset on each write |
+| `S:tests:<path>` | Hash | test → ms, for a long sync file. Written by runs on the trusted branch | None |
+| `S:branch:<branch>:tests:<path>` | Hash | test → ms, for a long sync file. Written by runs on any other branch | 14 days, reset on each write |
 
-A lane on the trusted branch writes `S:durations` (see the last section
-for what counts). Any other lane writes `S:branch:<branch>:durations`.
-Both write `S:kinds` and their own branch's failed set.
+A lane on the trusted branch writes `S:durations` and `S:tests:<path>` (see the
+last section for what counts). Any other lane writes the keys of its branch
+instead. Both write `S:kinds` and their own branch's failed set.
 
 A file's kind is `grouped` when any of its modules is async with a group,
 otherwise `sync` when any of its modules is not async, otherwise `async`.
+
+A sync file is long when its tests together take more than `split_ms` (see
+`R:meta`). The time of `setup_all` does not count, as splitting does not divide it.
+
+A test is named by its module and ExUnit's name for it, which includes the
+`describe` block, with a space between: `MyApp.UserTest test create/1 saves`. The
+name survives edits elsewhere in the file. A test that is renamed is a new test, and
+so is a doctest whose number changes. A test of a parameterized module has one name
+and one duration, the sum over all sets of parameters.
 
 ## Run keys
 
@@ -56,7 +73,7 @@ otherwise `sync` when any of its modules is not async, otherwise `async`.
 
 | Key | Type | Content | Written by |
 | --- | --- | --- | --- |
-| `R:meta` | Hash | `layout` = `1`, `suite`, `branch`, `lanes`, `batches` (count), `files` (count), `files_sha256`, `created` (Unix seconds) | start |
+| `R:meta` | Hash | `layout` = `2`, `suite`, `branch`, `lanes`, `batches` (count), `files` (count), `files_sha256`, `split_ms`, `created` (Unix seconds) | start |
 | `R:plan` | List | One JSON batch per element, in claim order. Index 0 is claimed first | start |
 | `R:shares` | Hash | lane → JSON share. One field per lane, also when the share is empty | start |
 | `R:next` | String | Index of the next batch to hand out. Starts at `0` | start, claim |
@@ -66,9 +83,41 @@ otherwise `sync` when any of its modules is not async, otherwise `async`.
 A batch is `{"files":["test/a_test.exs"],"predicted_ms":5000,"failed_first":false}`.
 A share is `{"files":["test/b_test.exs"],"predicted_ms":1200}`.
 `files` is always an array, possibly empty for a share, never empty for a
-batch. `predicted_ms` is the sum of the files' weights (see "The planner"),
-so it includes 100 ms per file for loading. The lanes work out from it when to
-stop claiming (see "Level lanes").
+batch. `predicted_ms` is the sum of the weights of the files and pieces (see "The
+planner"), so it includes 100 ms for loading each of them. The lanes work out
+from it when to stop claiming (see "Level lanes").
+
+`split_ms` is 30000, a constant of the planner. The lanes read it from the run, so
+that they agree with the planner on which files are long.
+
+### Pieces
+
+A piece is the part of a split file that one lane runs. A share that has pieces
+lists them in `pieces`, which start leaves out when there are none:
+
+```json
+{"files":[],"pieces":[{"file":"test/long_test.exs","tests":["LongTest test a"],"owner":true}],"predicted_ms":20100}
+```
+
+A split file has pieces in two or more shares, at most one in each, and is in no
+`files`. No test is in two pieces. Exactly one piece of each file has `owner` true.
+
+- The owner's lane runs all tests of the file but those that the other pieces name.
+- The lane of any other piece runs the tests that the piece names and no others.
+
+So a test that the plan does not know, because it is new, renamed or was excluded
+before, runs once, with the owner. A planned test that the file no longer has is
+ignored.
+
+A lane takes the tests of the other lanes out of the modules while these compile, so
+ExUnit does not see them (`Deadheat.Lane.Piece` says how). They are not in its
+counts, not even as excluded, and `--include` does not bring them back.
+
+Splitting a file has a price:
+
+- `setup_all` runs on every lane that has a test of the module.
+- Tests that depend on other tests of their file can break, as those may run on
+  another lane.
 
 ### Start
 
@@ -124,12 +173,13 @@ would read as a finished run.
 
 Before its first claim a lane reads `R:meta`. A missing key means the run
 has expired or never started: the lane fails and says so. A `layout` other
-than `1` also fails the lane, with a message to update.
+than `2` also fails the lane, with a message to update.
 
 ### Level lanes
 
-Fixed shares cannot be pulled, and one long sync file makes a share much
-heavier than the others. The lane that has it takes less from the queue
+Fixed shares cannot be pulled, and one long file can make a share much heavier than
+the others: a sync file whose tests have not been timed yet, a sync file with one long
+test or a grouped file. The lane that has it takes less from the queue
 instead. Before its first claim each lane reads all of `R:shares` and the
 `predicted_ms` of all batches and works out a limit:
 
@@ -163,6 +213,7 @@ takes a new run.
 
 What the rule does not see: lanes of different speed or `max_cases`, async
 groups that run at the same time (the share is then lighter than predicted),
+`setup_all` and new tests of split files (the share is then heavier),
 and sync files that are pulled because their kind is unknown.
 
 ### Done
@@ -217,8 +268,8 @@ still run, but step 3 is left out: a share that passed itself stays `failed`.
 
 ### Record durations
 
-One call per durations hash. `KEYS` = the hash. `ARGV` = lifetime in
-seconds (`0` for none), then path and ms in pairs. The stored value moves
+One call per hash of durations or tests. `KEYS` = the hash. `ARGV` = lifetime in
+seconds (`0` for none), then path or test and ms in pairs. The stored value moves
 a third of the way towards each new measurement, which damps the noise
 between runs. A measurement of less than half or more than double the stored
 value replaces it, so that a file that was fixed is planned right in the next
@@ -250,7 +301,21 @@ in it:
 - its duration, only when the file passed;
 - its kind, when the file defined at least one module;
 - its place in the branch's failed set: added when it failed, removed when
-  it passed.
+  it passed;
+- for a sync file that passed, its tests hash. When the file is long, the durations of
+  its tests are recorded and tests that did not run are removed. When it is not, the
+  hash is deleted, so the next run does not split the file.
+
+A lane that had a piece of a file does not know how long the whole file took or
+whether all of it passed. For such a file it writes only:
+
+- the durations of the tests it ran, when all of them passed. Tests that the piece
+  names but that did not run are removed from the tests hash;
+- the file's kind.
+
+The file's own duration stays as its last whole run left it, and the planner uses the
+sum of the tests instead. Its place in the failed set stays too, which matters only
+for files that are pulled.
 
 A file's duration is the time from `module_started` to `module_finished`,
 summed over the modules it defined. A file has failed when one of its
@@ -261,7 +326,8 @@ modules has failed or one of its tests is failed or invalid.
 `deadheat check` reads `R:meta`, `R:plan`, `R:shares`, `R:holders` and
 `R:done`. It passes when `b0` to `b<batches-1>` and `s1` to `s<lanes>` are
 all `passed` in `R:done`. Otherwise it fails and names what is missing or
-failed, with its files and the lane that holds it, if any. A batch that no lane
+failed, with its files and the lane that holds it, if any. A piece is named by its
+file. A batch that no lane
 holds was left to a lane that did not finish (see "Level lanes").
 
 A `failed` batch fails the check because a lane that is run again does not
@@ -287,13 +353,25 @@ Runs in `deadheat start`.
    default is the median of the durations known for this run's files, or
    1000 ms when none is known. The 100 ms stand for compiling and loading
    the file, which a recorded duration leaves out: without them, thousands
-   of fast files would make one batch.
+   of fast files would make one batch. For a sync file with a tests hash the
+   duration is the sum of its tests.
+
+   The tests come from the suite's hash, and those that the branch's hash has too
+   from there. When the branch has no such hash but a duration of its own for the
+   file, it is taken to have none: the file was not long when the branch last ran it.
 2. **Kinds.** A file whose kind is `sync` or `grouped` goes to the fixed
    shares. Every other file, including one with no recorded kind, is
    pulled.
-3. **Fixed shares.** Sort the fixed files by weight, largest first, ties
-   by path hash. Give each to the lane whose share is lightest so far,
-   ties to the lower lane number.
+3. **Fixed shares.** A sync file whose tests add up to more than `split_ms` is
+   replaced by its tests. The weight of a test is its duration. Sort the fixed
+   files and these tests by weight, largest first, ties by path hash and then by
+   the name of the test. Give each to the lane whose share is lightest so far,
+   ties to the lower lane number. The first test of a file that a lane gets adds
+   100 ms for loading the file.
+
+   The tests of a file that one lane has are its piece. The lowest lane with a
+   piece is the owner. When one lane has all tests of a file, it gets the whole
+   file instead.
 4. **Failed files.** The pulled files that are in the branch's failed set
    are cut first, in the same order as below, with the target fixed at the
    floor. Their batches have `failed_first` true. A failed path that is

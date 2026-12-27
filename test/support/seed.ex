@@ -27,26 +27,29 @@ defmodule Deadheat.Test.Seed do
   end
 
   @doc """
-  Writes a run. `batches` are lists of files, `shares` one list per lane.
+  Writes a run. `batches` are lists of files, `shares` one list per lane, in which
+  `{file, tests, owner?}` is a piece of a file.
 
   `files` are the files that start found, by default those of the plan. `without`
   names fields to leave out of the run's description. `batches_ms` and `shares_ms`
-  are the predicted durations, by default 1000 each.
+  are the predicted durations, by default 1000 each. A sync file is long, so that the
+  lanes record its tests, when these take more than `split_ms`, by default 30000.
   """
   def run(conn, run_key, opts) do
     batches = Keyword.fetch!(opts, :batches)
     shares = Keyword.fetch!(opts, :shares)
-    files = Keyword.get(opts, :files, List.flatten(batches ++ shares))
+    files = Keyword.get_lazy(opts, :files, fn -> planned(batches ++ shares) end)
     [suite, _, _] = String.split(run_key, ":")
 
     meta = %{
-      "layout" => Keyword.get(opts, :layout, "1"),
+      "layout" => Keyword.get(opts, :layout, "2"),
       "suite" => suite,
       "branch" => Keyword.get(opts, :branch, "main"),
       "lanes" => length(shares),
       "batches" => length(batches),
       "files" => length(files),
       "files_sha256" => Deadheat.Files.sha256(files),
+      "split_ms" => Keyword.get(opts, :split_ms, 30_000),
       "created" => System.os_time(:second)
     }
 
@@ -59,7 +62,7 @@ defmodule Deadheat.Test.Seed do
       |> Enum.zip(opts[:shares_ms] || Stream.cycle([1000]))
       |> Enum.with_index(1)
       |> Enum.flat_map(fn {{files, ms}, lane} ->
-        [lane, JSON.encode!(%{files: files, predicted_ms: ms})]
+        [lane, JSON.encode!(share(files, ms))]
       end)
 
     meta = Map.drop(meta, Keyword.get(opts, :without, []))
@@ -67,14 +70,32 @@ defmodule Deadheat.Test.Seed do
 
     commands = [
       ["HSET", key(run_key, "meta") | meta],
-      ["RPUSH", key(run_key, "plan") | plan],
       ["HSET", key(run_key, "shares") | shares],
       ["SET", key(run_key, "next"), "0"]
-      | for(name <- ~w(meta plan shares next), do: ["EXPIRE", key(run_key, name), @ttl])
+      | for(batch <- plan, do: ["RPUSH", key(run_key, "plan"), batch]) ++
+          for(name <- ~w(meta plan shares next), do: ["EXPIRE", key(run_key, name), @ttl])
     ]
 
     {:ok, _} = Redix.transaction_pipeline(conn, commands)
     :ok
+  end
+
+  defp planned(units) do
+    units
+    |> List.flatten()
+    |> Enum.map(fn
+      {file, _tests, _owner?} -> file
+      file -> file
+    end)
+    |> Enum.uniq()
+  end
+
+  # As start does, it leaves out the pieces when there are none.
+  defp share(files, ms) do
+    {files, pieces} = Enum.split_with(files, &is_binary/1)
+    pieces = for {file, tests, owner?} <- pieces, do: %{file: file, tests: tests, owner: owner?}
+    share = %{files: files, predicted_ms: ms}
+    if pieces == [], do: share, else: Map.put(share, :pieces, pieces)
   end
 
   def key(scope, name), do: "deadheat:{#{scope}}:#{name}"

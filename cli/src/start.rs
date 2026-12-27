@@ -120,11 +120,19 @@ fn same_run(run: &NewRun, meta: &HashMap<String, String>) -> Result<(), Error> {
 
 fn summary(settings: &Start, files: &[planner::File], plan: &Plan) -> String {
     let failed_first = plan.batches.iter().filter(|b| b.failed_first).count();
-    let fixed: usize = plan.shares.iter().map(|share| share.files.len()).sum();
+    let whole: usize = plan.shares.iter().map(|share| share.files.len()).sum();
+    let pieces = plan.shares.iter().flat_map(|share| &share.pieces);
+    let split = pieces.filter(|piece| piece.owner).count();
+    let fixed = whole + split;
+    let split = if split > 0 {
+        format!(" ({split} split by test)")
+    } else {
+        String::new()
+    };
     let unknown = files.iter().filter(|f| f.duration_ms.is_none()).count();
     format!(
         "planned run {} for {}
-  files:   {}, of which {fixed} in fixed shares and {unknown} without a recorded duration
+  files:   {}, of which {fixed} in fixed shares{split} and {unknown} without a recorded duration
   batches: {}, of which {failed_first} failed-first",
         settings.run_key,
         count(settings.lanes.get().into(), "lane", "lanes"),

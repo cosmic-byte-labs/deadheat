@@ -27,8 +27,16 @@ defmodule Deadheat.Lane.Tracker do
 
   @type error :: Store.reason() | {:unfinished, [Store.unit()]} | :missed_registration
 
-  @spec start_link(Store.conn(), Config.t()) :: GenServer.on_start()
-  def start_link(store, %Config{} = config), do: GenServer.start_link(__MODULE__, {store, config})
+  @typedoc """
+  What the plan says about splitting: `ms` is how long the tests of a sync file must
+  take together for it to be split, `pieces` the tests that this lane has of each file
+  that is split in this run.
+  """
+  @type split :: %{ms: non_neg_integer(), pieces: %{Path.t() => Enumerable.t(String.t())}}
+
+  @spec start_link(Store.conn(), Config.t(), split()) :: GenServer.on_start()
+  def start_link(store, %Config{} = config, split),
+    do: GenServer.start_link(__MODULE__, {store, config, split})
 
   @doc """
   Makes ExUnit's server report the test modules that register with it.
@@ -64,9 +72,9 @@ defmodule Deadheat.Lane.Tracker do
   def module_started(tracker, module, at), do: GenServer.cast(tracker, {:started, module, at})
 
   @doc "Reports a module finish. Called by the formatter."
-  @spec module_finished(pid(), module(), integer(), boolean()) :: :ok
-  def module_finished(tracker, module, at, failed?),
-    do: GenServer.cast(tracker, {:finished, module, at, failed?})
+  @spec module_finished(pid(), module(), integer(), boolean(), Progress.test_times()) :: :ok
+  def module_finished(tracker, module, at, failed?, tests \\ []),
+    do: GenServer.cast(tracker, {:finished, module, at, failed?, tests})
 
   @doc """
   Reports that a unit's files have been loaded.
@@ -127,11 +135,12 @@ defmodule Deadheat.Lane.Tracker do
   def confirm_share(tracker), do: GenServer.call(tracker, :confirm_share, :infinity)
 
   @impl true
-  def init({store, config}) do
+  def init({store, config, split}) do
     {:ok,
      %{
        store: store,
        config: config,
+       split: split,
        progress: %Progress{},
        rejected: [],
        share_passed?: false,
@@ -154,8 +163,8 @@ defmodule Deadheat.Lane.Tracker do
         {:started, module, at} ->
           Progress.started(state.progress, module, at)
 
-        {:finished, module, at, failed?} ->
-          Progress.finished(state.progress, module, at, failed?)
+        {:finished, module, at, failed?, tests} ->
+          Progress.finished(state.progress, module, at, failed?, tests)
 
         {:loaded, unit, files} ->
           Progress.loaded(state.progress, unit, files)
@@ -233,26 +242,48 @@ defmodule Deadheat.Lane.Tracker do
     end
   end
 
-  defp mark_done(%{store: store, config: config}, unit, result, outcomes) do
+  defp mark_done(%{store: store, config: config} = state, unit, result, outcomes) do
     case Store.done(store, config.run_key, unit, config.lane, result) do
-      {:ok, :applied} -> write_history(store, config, outcomes)
+      {:ok, :applied} -> write_history(state, outcomes)
       {:ok, :refused} -> :ok
       {:error, reason} -> {:error, reason}
     end
   end
 
-  defp write_history(store, %{suite: suite, branch: branch, trusted?: trusted?}, outcomes) do
-    {passed, failed} = Enum.split_with(outcomes, & &1.passed?)
-    scope = if trusted?, do: :trusted, else: {:branch, branch}
-    durations = for %{ms: ms, path: path} when ms != nil <- passed, do: {path, ms}
+  defp write_history(%{store: store, config: config, split: split}, outcomes) do
+    %{suite: suite, branch: branch} = config
+    scope = if config.trusted?, do: :trusted, else: {:branch, branch}
     kinds = for %{kind: kind, path: path} when kind != nil <- outcomes, do: {path, kind}
 
+    # This lane does not know what a file came to of which it ran a piece.
+    {pieces, whole} = Enum.split_with(outcomes, &is_map_key(split.pieces, &1.path))
+    {passed, failed} = Enum.split_with(whole, & &1.passed?)
+    durations = for %{ms: ms, path: path} when ms != nil <- passed, do: {path, ms}
+
+    {long, short} =
+      passed
+      |> Enum.filter(&(&1.kind == :sync))
+      |> Enum.split_with(&(Enum.sum_by(&1.tests, fn {_, ms} -> ms end) > split.ms))
+
+    tests =
+      for(%{path: path, tests: tests} <- long, do: {path, tests, :all}) ++
+        for %{path: path, tests: tests, passed?: true} <- pieces,
+            do: {path, tests, split.pieces[path]}
+
     with :ok <- Store.record_durations(store, suite, scope, durations),
+         :ok <- record_tests(store, suite, scope, tests),
+         :ok <- Store.forget_tests(store, suite, scope, Enum.map(short, & &1.path)),
          :ok <- Store.record_kinds(store, suite, kinds) do
       Store.update_failed(store, suite, branch,
         failed: Enum.map(failed, & &1.path),
         passed: Enum.map(passed, & &1.path)
       )
     end
+  end
+
+  defp record_tests(store, suite, scope, files) do
+    Enum.find_value(files, :ok, fn {path, tests, planned} ->
+      with :ok <- Store.record_tests(store, suite, scope, path, tests, planned), do: nil
+    end)
   end
 end

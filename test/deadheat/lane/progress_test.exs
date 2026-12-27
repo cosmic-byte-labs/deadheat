@@ -119,6 +119,22 @@ defmodule Deadheat.Lane.ProgressTest do
     end
   end
 
+  test "the tests of a sync file are timed under names that are unique in it" do
+    progress =
+      %{A => :sync, B => :async}
+      |> load(%{A => 2, B => 1})
+      |> Progress.finished(A, 0, false, x: 1_400, y: 0)
+      |> Progress.finished(A, 0, false, x: 1_400, y: 0)
+      |> Progress.finished(B, 0, false, x: 5_000)
+
+    # A runs with two sets of parameters.
+    assert {[%{tests: tests}], _} = Progress.pop(progress, @batch)
+    assert Enum.sort(tests) == [{"A x", 3}, {"A y", 0}, {"B x", 5}]
+
+    progress = %{A => :async} |> load() |> Progress.finished(A, 0, false, x: 1_000)
+    assert {[%{tests: []}], _} = Progress.pop(progress, @batch)
+  end
+
   test "one failed run fails the file" do
     progress =
       %{A => :async}

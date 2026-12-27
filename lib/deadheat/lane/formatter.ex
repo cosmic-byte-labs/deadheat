@@ -22,7 +22,8 @@ defmodule Deadheat.Lane.Formatter do
 
   def handle_cast({:module_finished, %ExUnit.TestModule{name: module} = info}, tracker) do
     failed? = failed?(info) or Enum.any?(info.tests, &failed?/1)
-    Tracker.module_finished(tracker, module, System.monotonic_time(), failed?)
+    tests = Enum.map(info.tests, &{&1.name, &1.time})
+    Tracker.module_finished(tracker, module, System.monotonic_time(), failed?, tests)
     {:noreply, tracker}
   end
 

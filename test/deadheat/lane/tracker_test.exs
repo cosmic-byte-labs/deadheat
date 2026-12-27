@@ -10,6 +10,8 @@ defmodule Deadheat.Lane.TrackerTest do
 
   @moduletag :redis
 
+  @unsplit %{ms: 30_000, pieces: %{}}
+
   setup :setup_suite
 
   setup %{conn: conn, suite: suite, run_key: run_key} do
@@ -28,7 +30,7 @@ defmodule Deadheat.Lane.TrackerTest do
       trusted?: true
     }
 
-    {:ok, tracker} = Tracker.start_link(store, config)
+    {:ok, tracker} = Tracker.start_link(store, config, @unsplit)
     %{store: store, tracker: tracker, config: config}
   end
 
@@ -80,7 +82,7 @@ defmodule Deadheat.Lane.TrackerTest do
     %{store: store, config: config, conn: conn, run_key: run_key} = context
 
     for {failed?, reject?} <- [{true, false}, {false, true}] do
-      {:ok, tracker} = Tracker.start_link(store, config)
+      {:ok, tracker} = Tracker.start_link(store, config, @unsplit)
       Tracker.registered(tracker, A, 1, false)
       Tracker.loaded(tracker, {:share, 1}, [{"a", %{A => :sync}}], reject?)
       Tracker.module_started(tracker, A, 0)
@@ -141,13 +143,58 @@ defmodule Deadheat.Lane.TrackerTest do
 
   test "a lane that is not trusted writes its branch's durations", context do
     %{store: store, config: config, conn: conn, suite: suite} = context
-    {:ok, tracker} = Tracker.start_link(store, %{config | trusted?: false})
+    {:ok, tracker} = Tracker.start_link(store, %{config | trusted?: false}, @unsplit)
     load(tracker, 0, "a", A)
     finish_module(tracker, A)
     assert Tracker.finish(tracker) == :ok
 
     assert hash(conn, key(suite, "durations")) == %{}
     assert hash(conn, key(suite, "branch:main:durations")) == %{"a" => "0"}
+  end
+
+  test "times the tests of a sync file only when they are long together", context do
+    %{conn: conn, suite: suite} = context
+    long = key(suite, "tests:long")
+    short = key(suite, "tests:short")
+    for key <- [long, short], do: Redix.command!(conn, ["HSET", key, "A old", "1"])
+
+    tracker =
+      run_share(context, %{ms: 100, pieces: %{}}, %{"long" => A, "short" => B}, fn
+        A -> [x: 60_000, y: 41_000]
+        B -> [x: 60_000, y: 40_000]
+      end)
+
+    assert Tracker.finish(tracker) == :ok
+    assert hash(conn, long) == %{"A x" => "60", "A y" => "41"}
+    assert hash(conn, short) == %{}
+    assert hash(conn, key(suite, "durations")) == %{"long" => "0", "short" => "0"}
+  end
+
+  test "a piece of a file writes only the durations of its tests", context do
+    %{conn: conn, suite: suite, run_key: run_key} = context
+    tests = key(suite, "tests:long")
+    failed = key(suite, "branch:main:failed")
+    known = ["A x", "1000", "A gone", "5", "A elsewhere", "7"]
+    Redix.command!(conn, ["HSET", tests | known])
+    Redix.command!(conn, ["SADD", failed, "long"])
+    split = %{ms: 100, pieces: %{"long" => ["A x", "A gone"]}}
+
+    # A failed piece changes nothing.
+    tracker = run_share(context, split, %{"long" => A}, fn A -> [x: 1_000] end, true)
+    assert Tracker.finish(tracker) == :ok
+    assert hash(conn, key(run_key, "done")) == %{"s1" => "failed"}
+    assert hash(conn, tests) == %{"A x" => "1000", "A gone" => "5", "A elsewhere" => "7"}
+
+    # The lane is run again.
+    tracker = run_share(context, split, %{"long" => A}, fn A -> [x: 1_000, new: 2_000] end)
+    assert Tracker.finish(tracker) == :ok
+    assert Tracker.confirm_share(tracker) == :ok
+    assert hash(conn, key(run_key, "done")) == %{"s1" => "passed"}
+    assert hash(conn, tests) == %{"A x" => "1", "A new" => "2", "A elsewhere" => "7"}
+
+    assert hash(conn, key(suite, "durations")) == %{}
+    assert hash(conn, key(suite, "kinds")) == %{"long" => "sync"}
+    assert set(conn, failed) == ["long"]
   end
 
   test "names the batches that never finished", %{tracker: tracker} do
@@ -191,6 +238,25 @@ defmodule Deadheat.Lane.TrackerTest do
   defp load(tracker, batch, path, module) do
     Tracker.registered(tracker, module, 1, true)
     Tracker.loaded(tracker, {:batch, batch}, [{path, %{module => :async}}])
+  end
+
+  # A lane whose share has sync files with one module each, all of which have run.
+  defp run_share(%{store: store, config: config}, split, files, times, failed? \\ false) do
+    {:ok, tracker} = Tracker.start_link(store, config, split)
+
+    Tracker.loaded(
+      tracker,
+      {:share, 1},
+      for({path, module} <- files, do: {path, %{module => :sync}})
+    )
+
+    for {_path, module} <- files do
+      Tracker.registered(tracker, module, 1, false)
+      Tracker.module_started(tracker, module, 0)
+      Tracker.module_finished(tracker, module, 0, failed?, times.(module))
+    end
+
+    tracker
   end
 
   defp finish_module(tracker, module) do

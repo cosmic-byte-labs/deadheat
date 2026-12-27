@@ -13,6 +13,7 @@ defmodule Deadheat.Lane.Progress do
   `use ExUnit.Case, register: false`, never runs.
   """
 
+  alias Deadheat.Lane.Piece
   alias Deadheat.Store
 
   @type kind :: :async | :sync | :grouped
@@ -22,14 +23,20 @@ defmodule Deadheat.Lane.Progress do
 
   @typedoc """
   What a file came to. `kind` is `nil` when it defined no test module and `ms`
-  when it has no usable duration, as when none of its modules ran.
+  when it has no usable duration, as when none of its modules ran. `tests` tells how
+  long each test of a sync file took, under its name in the plan. It is empty for
+  other files.
   """
   @type outcome :: %{
           path: Path.t(),
           passed?: boolean(),
           kind: kind() | nil,
-          ms: non_neg_integer() | nil
+          ms: non_neg_integer() | nil,
+          tests: [{String.t(), non_neg_integer()}]
         }
+
+  @typedoc "The tests of one module run and how long each took, in microseconds."
+  @type test_times :: [{name :: atom(), non_neg_integer()}]
 
   @type t :: %__MODULE__{
           units: %{Store.unit() => [loaded_file()]},
@@ -38,7 +45,15 @@ defmodule Deadheat.Lane.Progress do
 
   defstruct units: %{}, modules: %{}
 
-  @no_runs %{registered: 0, async: 0, started: 0, finished: 0, time: 0, failed?: false}
+  @no_runs %{
+    registered: 0,
+    async: 0,
+    started: 0,
+    finished: 0,
+    time: 0,
+    failed?: false,
+    tests: []
+  }
 
   # No test file takes a day. More is a mistake in the bookkeeping, and history
   # that wrong would spoil the plans of many runs.
@@ -68,14 +83,15 @@ defmodule Deadheat.Lane.Progress do
   end
 
   @doc "Counts the end of a module at monotonic time `at` (native unit)."
-  @spec finished(t(), module(), integer(), boolean()) :: t()
-  def finished(progress, module, at, failed?) do
+  @spec finished(t(), module(), integer(), boolean(), test_times()) :: t()
+  def finished(progress, module, at, failed?, tests \\ []) do
     update(progress, module, fn counts ->
       %{
         counts
         | finished: counts.finished + 1,
           time: counts.time + at,
-          failed?: counts.failed? or failed?
+          failed?: counts.failed? or failed?,
+          tests: tests ++ counts.tests
       }
     end)
   end
@@ -136,13 +152,26 @@ defmodule Deadheat.Lane.Progress do
 
   defp outcome(progress, {path, modules}) do
     counts = Enum.map(modules, fn {module, _kind} -> counts(progress, module) end)
+    kind = file_kind(Map.values(modules))
 
     %{
       path: path,
       passed?: not Enum.any?(counts, & &1.failed?),
-      kind: file_kind(Map.values(modules)),
-      ms: duration(counts)
+      kind: kind,
+      ms: duration(counts),
+      tests: if(kind == :sync, do: tests(progress, Map.keys(modules)), else: [])
     }
+  end
+
+  # A test of a parameterized module counts once, with the sum of its runs.
+  defp tests(progress, modules) do
+    times =
+      for module <- modules,
+          {test, time} <- counts(progress, module).tests,
+          reduce: %{},
+          do: (times -> Map.update(times, Piece.test_name(module, test), time, &(&1 + time)))
+
+    for {name, time} <- times, do: {name, round(time / 1000)}
   end
 
   defp duration([]), do: 0

@@ -331,6 +331,81 @@ defmodule Deadheat.LanesTest do
       assert conn |> hash(key(run_key, "done")) |> map_size() == 36 + 3
     end
 
+    test "the tests of a long sync file are spread over the lanes", context do
+      %{conn: conn, suite: suite} = context
+      project = napping_project(context.tmp_dir)
+      file = long_file(project, ["slow", "old", "shared"])
+      tests = key(suite, "tests:#{file}")
+      durations = key(suite, "durations")
+      env = %{"DEADHEAT_BRANCH" => "main"}
+      include = ["--exclude", "slow", "--include", "slow"]
+
+      # The first run knows nothing about the tests.
+      Seed.run(conn, context.run_key, batches: [], shares: [[file], []], split_ms: 100)
+
+      for {output, status} <- run_lanes(context, 2, env, ["--exclude", "slow"], project),
+          do: assert(status == 0, output)
+
+      slow = "Long.OneTest test slow"
+      old = "Long.OneTest test old"
+      loop = for i <- 1..3, do: "Long.OneTest test loop #{i}"
+      both = ["Long.OneTest test shared", "Long.TwoTest test shared"]
+      # Not "slow", as it is excluded.
+      assert Enum.sort(Map.keys(hash(conn, tests))) == Enum.sort([old | loop] ++ both)
+      assert %{^file => whole} = hash(conn, durations)
+
+      # Between the runs one test is added and one removed. Lane 1 has the owner's
+      # piece. Lane 2 has the tagged test, and no test of the second module.
+      [loop_1, loop_2, loop_3] = loop
+      long_file(project, ["slow", "new", "shared"])
+
+      shares = [
+        [{file, [old, loop_1, loop_3 | tl(both)], true}],
+        [{file, [slow, loop_2, hd(both)], false}]
+      ]
+
+      second = %{context | run_key: "#{suite}:run:2"}
+      Seed.run(conn, second.run_key, batches: [], shares: shares, split_ms: 100)
+      File.rm!(log(context))
+      fail = Map.put(env, "FAIL", "Long.OneTest test loop 2")
+
+      [{output_1, 0}, {output_2, 2}] = run_lanes(second, 2, fail, include, project)
+
+      lane_2 = ["2 #{slow}", "2 #{loop_2}", "2 #{hd(both)}", "2 setup_all Long.OneTest"]
+
+      assert Enum.sort(runs(context)) ==
+               Enum.sort(
+                 # The second module runs with two sets of parameters.
+                 lane_2 ++
+                   ["1 #{loop_1}", "1 #{loop_3}", "1 Long.OneTest test new"] ++
+                   ["1 setup_all Long.OneTest"] ++
+                   List.duplicate("1 #{List.last(both)}", 2) ++
+                   List.duplicate("1 setup_all Long.TwoTest", 2)
+               )
+
+      # ExUnit does not count the tests of the other lane, not even as excluded.
+      assert output_1 =~ "Result: 5 passed\n"
+      refute output_1 <> output_2 =~ "excluded"
+      assert hash(conn, key(second.run_key, "done")) == %{"s1" => "passed", "s2" => "failed"}
+
+      recorded = Map.keys(hash(conn, tests))
+      assert "Long.OneTest test new" in recorded
+      refute old in recorded
+      refute slow in recorded
+
+      # Run again, the lane has the same piece.
+      File.rm!(log(context))
+
+      {output, 0} =
+        run_lane(second, 2, Map.put(env, "DEADHEAT_LANES", "2"), include, project)
+
+      refute output =~ "excluded"
+      assert Enum.sort(runs(context)) == Enum.sort(lane_2)
+      assert hash(conn, key(second.run_key, "done")) == %{"s1" => "passed", "s2" => "passed"}
+      assert slow in Map.keys(hash(conn, tests))
+      assert hash(conn, durations) == %{file => whole}
+    end
+
     test "a lane does not come back for the batches it left, another lane runs them", context do
       %{conn: conn, run_key: run_key} = context
       batches = [[@plain_a], [@two_modules], [@plain_b]]
@@ -721,6 +796,69 @@ defmodule Deadheat.LanesTest do
       end
     end
     """)
+
+    path
+  end
+
+  # Writes a sync file with two modules, whose tests log their lane and name.
+  # `names` are the tests of the first module, of which "slow" is tagged as well.
+  defp long_file(project, names) do
+    path = "test/long_test.exs"
+
+    tests =
+      Enum.map_join(names, "\n", fn name ->
+        tag = if name == "slow", do: "@tag :slow\n"
+        ~s(#{tag}test "#{name}", context, do: run(context\))
+      end)
+
+    File.write!(
+      Path.join(project, path),
+      ~S'''
+      defmodule Long.Case do
+        use ExUnit.CaseTemplate
+
+        using do
+          quote do
+            import Long.Case
+
+            setup_all %{module: module}, do: log("setup_all #{inspect(module)}")
+          end
+        end
+
+        def log(line) do
+          line = [System.fetch_env!("DEADHEAT_LANE"), " ", line, "\n"]
+          File.write!(System.fetch_env!("SUITE_LOG"), line, [:append])
+        end
+
+        def run(%{module: module, test: test}) do
+          name = "#{inspect(module)} #{test}"
+          log(name)
+          Process.sleep(30)
+          assert System.get_env("FAIL") != name
+        end
+      end
+      ''' <>
+        """
+
+        defmodule Long.OneTest do
+          use Long.Case, async: false
+
+          #{tests}
+
+          describe "loop" do
+            for i <- 1..3 do
+              test to_string(i), context, do: run(context)
+            end
+          end
+        end
+
+        defmodule Long.TwoTest do
+          use Long.Case, async: false, parameterize: [%{p: 1}, %{p: 2}]
+
+          test "shared", context, do: run(context)
+        end
+        """
+    )
 
     path
   end

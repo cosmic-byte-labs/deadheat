@@ -42,6 +42,13 @@ defmodule Mix.Tasks.Deadheat.Test do
   choose other tests need their own suite name (`DEADHEAT_SUITE`), as their files
   take another time.
 
+  ## Long sync files
+
+  When the tests of a sync file took more than 30 seconds together, the next plan may
+  spread them over the lanes. This lane then runs only its own tests of the file and
+  does not mention the others. `setup_all` runs on each of these lanes, and a test
+  that needs another test of the file to run before it can fail.
+
   ## Umbrella projects
 
   Run `deadheat start` and `mix deadheat.test` in the directory of each

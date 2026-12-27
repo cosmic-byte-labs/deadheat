@@ -30,6 +30,11 @@ Status: early. The ExUnit adapter and a local file counter come first.
    others' stops claiming early and leaves them enough work to end when it does.
    It does not come back for the batches it left. If the other lanes never get to
    them, the completeness check fails the run and names them.
+6. **A long sync file is split by test.** When the tests of a sync file take more
+   than 30 seconds together, the lanes record how long each one took. The next run
+   deals them out over the fixed shares like files. Every lane with some of them
+   compiles the file and runs only its own. One lane also runs the tests that are new
+   since then, so none is left out or run twice.
 
 For a 10-lane suite of about 11,000 files with even fixed shares this is roughly
 80 claims per run.
@@ -66,6 +71,12 @@ test files into the running suite, so async modules can be streamed in. Demand
 is read from the formatter's `module_started` and `module_finished` events.
 Sync modules and async groups only run once loading has finished, so they are
 planned statically at first.
+
+Splitting a long sync file has two limits. `setup_all` runs again on every lane that
+has a test of its module, and that time is not in the plan. And tests that rely on
+another test of their file having run before them can fail, as that one may run on
+another lane. Files of async groups are not split. A lane does not show the tests that
+other lanes run, not even as excluded.
 
 A lane runs one ExUnit suite: the batches it claims, then its fixed share. So its
 log has one summary, and a formatter that writes a report file covers the whole

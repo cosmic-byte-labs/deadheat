@@ -87,7 +87,7 @@ fn verify(run_key: &str, run: &Run) -> Result<String, Error> {
             continue;
         }
         let json = run.shares.get(&lane.to_string()).map_or("", String::as_str);
-        let files = serde_json::from_str(json).map(|share: Share| share.files);
+        let files = serde_json::from_str(json).map(names);
         let title = format!("the fixed share of lane {lane}");
         if state.is_some() {
             failed_shares += 1;
@@ -142,6 +142,13 @@ fn number<T: std::str::FromStr>(run_key: &str, run: &Run, field: &str) -> Result
     })
 }
 
+/// The files of a share, whole ones first.
+fn names(share: Share) -> Vec<String> {
+    let pieces = share.pieces.into_iter();
+    let pieces = pieces.map(|piece| format!("{} (part of its tests)", piece.file));
+    share.files.into_iter().chain(pieces).collect()
+}
+
 fn describe(report: &mut String, title: &str, files: serde_json::Result<Vec<String>>) {
     let files = match files {
         Ok(files) if files.is_empty() => vec!["(no files)".to_string()],
@@ -168,7 +175,7 @@ mod tests {
         let batch =
             |file| format!(r#"{{"files":["{file}"],"predicted_ms":1,"failed_first":false}}"#);
         Run {
-            meta: map(&[("layout", "1"), ("batches", "2"), ("lanes", "2")]),
+            meta: map(&[("layout", "2"), ("batches", "2"), ("lanes", "2")]),
             plan: vec![batch("test/a_test.exs"), batch("test/b_test.exs")],
             shares: map(&[
                 ("1", r#"{"files":["test/c_test.exs"],"predicted_ms":1}"#),
@@ -231,6 +238,24 @@ lane that is run again runs its fixed share and the callbacks again, but not its
     }
 
     #[test]
+    fn a_piece_that_failed_or_never_finished_names_its_file() {
+        let piece = r#"{"files":["test/c_test.exs"],"predicted_ms":1,
+            "pieces":[{"file":"test/long_test.exs","tests":["M test a"],"owner":true}]}"#;
+        let mut run = complete();
+        run.shares.insert("1".into(), piece.into());
+        assert!(verify("s:1:1", &run).is_ok());
+
+        let files = "\n    test/c_test.exs\n    test/long_test.exs (part of its tests)\n";
+        run.done.insert("s1".into(), "failed".into());
+        let failed = format!("share of lane 1, failed:{files}");
+        assert!(failure(&run).contains(&failed), "{}", failure(&run));
+
+        run.done.remove("s1");
+        let missing = format!("share of lane 1, never finished:{files}");
+        assert!(failure(&run).contains(&missing), "{}", failure(&run));
+    }
+
+    #[test]
     fn only_passed_passes() {
         let mut run = complete();
         run.done.insert("b1".into(), String::new());
@@ -287,8 +312,8 @@ not come back for those."
         assert!(failure(&run).contains("should have 2 fixed shares, but the store holds 1"));
 
         let mut run = complete();
-        run.meta.insert("layout".into(), "2".into());
-        assert!(failure(&run).contains("store layout \"2\""));
+        run.meta.insert("layout".into(), "1".into());
+        assert!(failure(&run).contains("store layout \"1\""));
     }
 
     #[test]

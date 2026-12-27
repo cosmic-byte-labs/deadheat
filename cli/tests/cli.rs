@@ -309,7 +309,8 @@ fn start_writes_the_plan_as_the_contract_says() {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     assert!(now.as_secs() - created < 60);
     let expected = [
-        ("layout", "1"),
+        ("layout", "2"),
+        ("split_ms", "30000"),
         ("suite", &project.suite),
         ("branch", "feature/x"),
         ("lanes", "2"),
@@ -330,6 +331,66 @@ fn start_writes_the_plan_as_the_contract_says() {
         let ttl: i64 = store.connection.ttl(store.run_key(name)).unwrap();
         assert!((604_700..=604_800).contains(&ttl), "{name} lives {ttl} s");
     }
+}
+
+#[test]
+fn start_splits_a_long_sync_file_by_the_history_of_its_tests() {
+    let names = ["back", "branch", "kind", "long", "short"];
+    let files = names.map(|name| format!("test/{name}_test.exs"));
+    let project = Project::new("split", &files.each_ref().map(String::as_str));
+    let Some(mut store) = TestStore::open(&project) else {
+        return;
+    };
+    let kinds = store.suite_key("kinds");
+    let suite_durations = store.suite_key("durations");
+    let branch_durations = store.suite_key("branch:feature/x:durations");
+    let of_suite = |name: &str| format!("tests:test/{name}_test.exs");
+    let of_branch = |name: &str| format!("branch:feature/x:tests:test/{name}_test.exs");
+    let mut pipe = redis::pipe();
+    for name in names {
+        let file = format!("test/{name}_test.exs");
+        let kind = if name == "kind" { "async" } else { "sync" };
+        pipe.hset(&kinds, &file, kind);
+        pipe.hset(&suite_durations, &file, 1000);
+    }
+    let long = [("M test a", 20_000), ("M test b", 15_000)];
+    let _: () = pipe
+        .hset_multiple(store.suite_key(&of_suite("long")), &long)
+        .hset(store.suite_key(&of_suite("long")), "M test c", "junk")
+        // The branch knows one test better.
+        .hset_multiple(store.suite_key(&of_suite("branch")), &long)
+        .hset(store.suite_key(&of_suite("branch")), "M test b", 16_000)
+        .hset(store.suite_key(&of_branch("branch")), "M test a", 30_000)
+        // The branch found the file short.
+        .hset_multiple(store.suite_key(&of_suite("back")), &long)
+        .hset(&branch_durations, "test/back_test.exs", 2000)
+        // Only sync files are split.
+        .hset_multiple(store.suite_key(&of_suite("kind")), &long)
+        .query(&mut store.connection)
+        .unwrap();
+
+    let output = project.start(&store.url, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report = stderr(&output);
+    assert!(
+        report.contains("5, of which 4 in fixed shares (2 split by test) and 0 without"),
+        "{report}"
+    );
+    assert_eq!(
+        store.plan(),
+        [r#"{"files":["test/kind_test.exs"],"predicted_ms":1100,"failed_first":false}"#]
+    );
+    // 30100 for lane 1, 20100 and 16100 for lane 2, 15100 for lane 1. The lighter
+    // lane 2 then gets the short files, of 2100 and 1100.
+    let shares = store.hash(&store.run_key("shares"));
+    assert_eq!(
+        shares["1"],
+        r#"{"files":[],"pieces":[{"file":"test/branch_test.exs","tests":["M test a"],"owner":true},{"file":"test/long_test.exs","tests":["M test b"],"owner":true}],"predicted_ms":45200}"#
+    );
+    assert_eq!(
+        shares["2"],
+        r#"{"files":["test/back_test.exs","test/short_test.exs"],"pieces":[{"file":"test/long_test.exs","tests":["M test a"],"owner":false},{"file":"test/branch_test.exs","tests":["M test b"],"owner":false}],"predicted_ms":39400}"#
+    );
 }
 
 #[test]
@@ -387,11 +448,11 @@ fn a_different_job_with_the_same_run_key_is_an_error() {
 
     let _: () = store
         .connection
-        .hset(store.run_key("meta"), "layout", "2")
+        .hset(store.run_key("meta"), "layout", "1")
         .unwrap();
     let output = project.start(&store.url, &["test/a_test.exs"]);
     assert_eq!(output.status.code(), Some(1));
-    assert!(stderr(&output).contains("layout: 2 there, 1 here"));
+    assert!(stderr(&output).contains("layout: 1 there, 2 here"));
 }
 
 #[test]

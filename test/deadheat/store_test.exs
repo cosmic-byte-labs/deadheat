@@ -42,7 +42,8 @@ defmodule Deadheat.StoreTest do
                 lanes: 2,
                 batches: 2,
                 files: 4,
-                files_sha256: "211374bfc02b4c2c82417389b99960509ba56e2d68b27dc52fb1304e6f3a95b9"
+                files_sha256: "211374bfc02b4c2c82417389b99960509ba56e2d68b27dc52fb1304e6f3a95b9",
+                split_ms: 30_000
               }}
   end
 
@@ -53,8 +54,8 @@ defmodule Deadheat.StoreTest do
   end
 
   test "refuses another layout", %{conn: conn, run_key: run_key} do
-    Seed.run(conn, run_key, [layout: "2"] ++ @two_batches)
-    assert {:error, {:unsupported_layout, "2"} = reason} = Store.fetch_meta(conn, run_key)
+    Seed.run(conn, run_key, [layout: "1"] ++ @two_batches)
+    assert {:error, {:unsupported_layout, "1"} = reason} = Store.fetch_meta(conn, run_key)
     assert Store.format_error(reason) =~ "update deadheat"
   end
 
@@ -63,13 +64,41 @@ defmodule Deadheat.StoreTest do
 
     assert Store.fetch_shares(conn, run_key, 2) ==
              {:ok,
-              [%{files: ["test/s_test.exs"], predicted_ms: 70}, %{files: [], predicted_ms: 0}]}
+              [
+                %{files: ["test/s_test.exs"], pieces: [], predicted_ms: 70},
+                %{files: [], pieces: [], predicted_ms: 0}
+              ]}
 
     assert Store.fetch_shares(conn, run_key, 3) == {:error, :share_not_found}
     assert Store.fetch_predictions(conn, run_key) == {:ok, [900, 800]}
 
     Redix.command!(conn, ["RPUSH", key(run_key, "plan"), "{}"])
     assert Store.fetch_predictions(conn, run_key) == {:error, {:malformed, "batch"}}
+  end
+
+  test "reads the pieces of split files", %{conn: conn, run_key: run_key} do
+    long = "test/long_test.exs"
+    shares = [["a", {long, ["M test a"], true}], [{long, ["M test b"], false}]]
+    Seed.run(conn, run_key, batches: [], shares: shares)
+
+    assert Store.fetch_shares(conn, run_key, 2) ==
+             {:ok,
+              [
+                %{
+                  files: ["a"],
+                  pieces: [%{file: long, tests: ["M test a"], owner?: true}],
+                  predicted_ms: 1000
+                },
+                %{
+                  files: [],
+                  pieces: [%{file: long, tests: ["M test b"], owner?: false}],
+                  predicted_ms: 1000
+                }
+              ]}
+
+    broken = ~s({"files":[],"pieces":[{"file":"a"}],"predicted_ms":1})
+    Redix.command!(conn, ["HSET", key(run_key, "shares"), "1", broken])
+    assert Store.fetch_shares(conn, run_key, 2) == {:error, {:malformed, "fixed share"}}
   end
 
   test "a lane that stops at a limit leaves the rest to be claimed", context do
@@ -190,6 +219,29 @@ defmodule Deadheat.StoreTest do
     assert hash(conn, key(suite, "branch:topic/x:durations")) == %{"a" => "5"}
     assert hash(conn, key(suite, "durations")) == %{}
     assert_ttl(conn, key(suite, "branch:topic/x:durations"), 1_209_600)
+  end
+
+  test "keeps the durations of the tests that a file still has", context do
+    %{conn: conn, suite: suite} = context
+    of_suite = key(suite, "tests:a")
+    of_branch = key(suite, "branch:topic:tests:a")
+
+    assert Store.record_tests(conn, suite, :trusted, "a", [{"M x", 900}, {"M y", 9}], :all) == :ok
+    assert Store.record_tests(conn, suite, :trusted, "a", [{"M x", 600}, {"M z", 1}], :all) == :ok
+    assert hash(conn, of_suite) == %{"M x" => "800", "M z" => "1"}
+    assert Redix.command!(conn, ["TTL", of_suite]) == -1
+
+    # Of a piece, only the planned tests that did not run are gone.
+    assert Store.record_tests(conn, suite, :trusted, "a", [{"M new", 5}], ["M z"]) == :ok
+    assert hash(conn, of_suite) == %{"M x" => "800", "M new" => "5"}
+
+    assert Store.record_tests(conn, suite, {:branch, "topic"}, "a", [{"M x", 7}], ["M x"]) == :ok
+    assert hash(conn, of_branch) == %{"M x" => "7"}
+    assert_ttl(conn, of_branch, 14 * 24 * 60 * 60)
+
+    assert Store.forget_tests(conn, suite, {:branch, "topic"}, ["a", "b"]) == :ok
+    assert hash(conn, of_branch) == %{}
+    assert hash(conn, of_suite) != %{}
   end
 
   test "records kinds", %{conn: conn, suite: suite} do

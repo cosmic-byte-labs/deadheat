@@ -2,7 +2,7 @@
 //! gives the same plan.
 
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::num::{NonZeroU16, NonZeroU64};
 
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,10 @@ const FALLBACK_DURATION_MS: u32 = 1000;
 /// a CI machine is slower.
 const LOAD_MS: u64 = 100;
 
+/// A sync file whose tests together take longer than this is split by test. The
+/// lanes read it from the run, as they record the durations of such tests.
+pub const SPLIT_MS: u64 = 30_000;
+
 const TWO: NonZeroU64 = NonZeroU64::new(2).unwrap();
 
 /// A batch aims for this fraction of the work that is left: half a lane's part.
@@ -34,6 +38,9 @@ pub struct File {
     /// 32 bits hold 49 days, and keep every sum within 64 bits.
     pub duration_ms: Option<u32>,
     pub kind: Option<Kind>,
+    /// What each test of a long sync file took, under names that are unique in
+    /// the file. Empty for other files.
+    pub tests: Vec<(String, u32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -61,12 +68,26 @@ pub struct Batch {
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Share {
     pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pieces: Vec<Piece>,
     pub predicted_ms: u64,
+}
+
+/// The part of a split file that one lane runs.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct Piece {
+    pub file: String,
+    pub tests: Vec<String>,
+    /// The lane also runs the tests of the file that no piece names. True for
+    /// one piece of each file.
+    pub owner: bool,
 }
 
 struct Weighted<'a> {
     path: &'a str,
-    /// The duration and `LOAD_MS`.
+    /// Set for one test of a file that is split.
+    test: Option<&'a str>,
+    /// The duration, and `LOAD_MS` for a whole file.
     ms: u64,
 }
 
@@ -89,9 +110,25 @@ pub fn plan(
             Some(Kind::Async) | None if failed.contains(&file.path) => &mut failed_first,
             Some(Kind::Async) | None => &mut rest,
         };
+        // The duration of a file that was split in the last runs is out of date.
+        let of_tests: u64 = file.tests.iter().map(|(_, ms)| u64::from(*ms)).sum();
+        if file.kind == Some(Kind::Sync) && of_tests > SPLIT_MS {
+            group.extend(file.tests.iter().map(|(test, ms)| Weighted {
+                path: &file.path,
+                test: Some(test),
+                ms: u64::from(*ms),
+            }));
+            continue;
+        }
+        let duration = if file.tests.is_empty() {
+            u64::from(file.duration_ms.unwrap_or(default))
+        } else {
+            of_tests
+        };
         group.push(Weighted {
             path: &file.path,
-            ms: LOAD_MS + u64::from(file.duration_ms.unwrap_or(default)),
+            test: None,
+            ms: LOAD_MS + duration,
         });
     }
 
@@ -128,12 +165,13 @@ fn median(mut values: Vec<u32>) -> Option<u32> {
     Some(lower.midpoint(upper))
 }
 
-/// Largest first, ties by the SHA-256 of the path.
+/// Largest first, ties by the SHA-256 of the path and then by the test.
 fn sort(files: &mut [Weighted]) {
     files.sort_by_cached_key(|file| {
         (
             Reverse(file.ms),
             <[u8; 32]>::from(Sha256::digest(file.path)),
+            file.test,
         )
     });
 }
@@ -163,18 +201,56 @@ fn cut(mut files: Vec<Weighted>, failed_first: bool, target: impl Fn(u64) -> u64
     batches
 }
 
-/// Gives each file to the lane with the lightest share so far.
+/// Gives each file, and each test of a split file, to the lane with the lightest
+/// share so far.
 fn share_out(mut files: Vec<Weighted>, lanes: NonZeroU16) -> Vec<Share> {
     sort(&mut files);
     let mut shares: Vec<Share> = (0..lanes.get()).map(|_| Share::default()).collect();
-    for file in files {
+    for file in &files {
         // min_by_key returns the first of equals: the lower lane number.
-        if let Some(lightest) = shares.iter_mut().min_by_key(|share| share.predicted_ms) {
+        let Some(lightest) = shares.iter_mut().min_by_key(|share| share.predicted_ms) else {
+            continue;
+        };
+        lightest.predicted_ms += file.ms;
+        let Some(test) = file.test else {
             lightest.files.push(file.path.to_string());
-            lightest.predicted_ms += file.ms;
+            continue;
+        };
+        let piece = lightest.pieces.iter_mut().find(|p| p.file == file.path);
+        if let Some(piece) = piece {
+            piece.tests.push(test.to_string());
+        } else {
+            // Every lane with a piece loads the file.
+            lightest.predicted_ms += LOAD_MS;
+            lightest.pieces.push(Piece {
+                file: file.path.to_string(),
+                tests: vec![test.to_string()],
+                owner: false,
+            });
         }
     }
+    let split = files.iter().filter(|file| file.test.is_some());
+    for path in split.map(|file| file.path).collect::<BTreeSet<_>>() {
+        name_owner(&mut shares, path);
+    }
     shares
+}
+
+/// Makes the lowest lane with a piece of the file its owner. A file that only one
+/// lane has is not split after all.
+fn name_owner(shares: &mut [Share], path: &str) {
+    let mut holders = shares.iter_mut().filter_map(|share| {
+        let index = share.pieces.iter().position(|piece| piece.file == path)?;
+        Some((share, index))
+    });
+    let Some((share, index)) = holders.next() else {
+        return;
+    };
+    if holders.next().is_some() {
+        share.pieces[index].owner = true;
+    } else {
+        share.files.push(share.pieces.remove(index).file);
+    }
 }
 
 #[cfg(test)]
@@ -186,6 +262,24 @@ mod tests {
             path: path(name),
             duration_ms: duration_ms.into(),
             kind,
+            tests: Vec::new(),
+        }
+    }
+
+    /// A sync file with test history. Its own duration is out of date.
+    fn tested(name: &str, tests: &[(&str, u32)]) -> File {
+        let tests = tests.iter().map(|(test, ms)| (test.to_string(), *ms));
+        File {
+            tests: tests.collect(),
+            ..file(name, 999_999, Some(Kind::Sync))
+        }
+    }
+
+    fn piece(name: &str, tests: &[&str], owner: bool) -> Piece {
+        Piece {
+            file: path(name),
+            tests: tests.iter().map(ToString::to_string).collect(),
+            owner,
         }
     }
 
@@ -213,6 +307,7 @@ mod tests {
     fn share(names: &[&str], predicted_ms: u64) -> Share {
         Share {
             files: paths(names),
+            pieces: vec![],
             predicted_ms,
         }
     }
@@ -426,6 +521,76 @@ mod tests {
         files.truncate(9000);
         let plan = plan_with_defaults(&files, &[], 4);
         assert_eq!(plan.batches[0].predicted_ms, 9_000_000 / 8);
+    }
+
+    #[test]
+    fn a_long_sync_file_is_dealt_by_test() {
+        let long = [("M a", 20_000), ("M b", 9000), ("N a", 9000), ("N c", 0)];
+        let files = [tested("long", &long), file("whole", 8000, Some(Kind::Sync))];
+        let shares = [
+            // Lane 2 is lighter until it has `whole`, which leaves `N c` to lane 1.
+            Share {
+                pieces: vec![piece("long", &["M a", "N c"], true)],
+                ..share(&[], 100 + 20_000)
+            },
+            Share {
+                pieces: vec![piece("long", &["M b", "N a"], false)],
+                ..share(&["whole"], 100 + 9000 + 9000 + 100 + 8000)
+            },
+        ];
+        assert_eq!(plan_with_defaults(&files, &[], 2).shares, shares);
+
+        let json = serde_json::to_string(&shares[0]).unwrap();
+        let long = path("long");
+        assert_eq!(
+            json,
+            format!(
+                r#"{{"files":[],"pieces":[{{"file":"{long}","tests":["M a","N c"],"owner":true}}],"predicted_ms":20100}}"#
+            )
+        );
+        assert_eq!(serde_json::from_str::<Share>(&json).unwrap(), shares[0]);
+    }
+
+    #[test]
+    fn every_test_is_planned_once_and_every_split_file_has_one_owner() {
+        let names: Vec<String> = (0..60).map(|i| format!("M test {i}")).collect();
+        let tests = (0..).step_by(97).zip(&names);
+        let tests: Vec<_> = tests.map(|(ms, name)| (name.as_str(), ms)).collect();
+        let mut files = vec![tested("a", &tests), tested("b", &tests)];
+        files.push(file("c", 40_000, Some(Kind::Sync)));
+        let expected = plan_with_defaults(&files, &[], 7);
+        for name in ["a", "b"] {
+            let pieces = expected.shares.iter().flat_map(|share| &share.pieces);
+            let pieces: Vec<_> = pieces.filter(|piece| piece.file == path(name)).collect();
+            assert!(pieces.len() > 1);
+            assert_eq!(pieces.iter().filter(|piece| piece.owner).count(), 1);
+            let mut planned: Vec<_> = pieces.iter().flat_map(|piece| &piece.tests).collect();
+            planned.sort();
+            let mut all: Vec<_> = names.iter().collect();
+            all.sort();
+            assert_eq!(planned, all);
+        }
+
+        // The history of tests comes in no particular order.
+        files[0].tests.reverse();
+        files.reverse();
+        assert_eq!(plan_with_defaults(&files, &[], 7), expected);
+    }
+
+    #[test]
+    fn a_file_is_whole_when_it_is_short_or_one_lane_has_all_of_it() {
+        // Not longer than the threshold. It weighs what its tests take.
+        let short = tested("a", &[("M a", 20_000), ("M b", 10_000)]);
+        let plan = plan_with_defaults(&[short], &[], 2);
+        assert_eq!(plan.shares, [share(&["a"], 30_100), share(&[], 0)]);
+
+        let long = tested("a", &[("M a", 20_000), ("M b", 10_001)]);
+        let plan = plan_with_defaults(std::slice::from_ref(&long), &[], 1);
+        assert_eq!(plan.shares, [share(&["a"], 30_101)]);
+        assert_eq!(
+            plan_with_defaults(&[long], &[], 2).shares[1].pieces.len(),
+            1
+        );
     }
 
     /// Durations of 0 ms leave only what loading costs.

@@ -42,6 +42,10 @@ defmodule Deadheat.Lane do
     * ExUnit runs sync modules and async groups only after loading has ended.
       The planner puts files known to hold them in the fixed shares. Unknown
       ones are pulled, never delay a claim, and run at the end of the lane.
+    * The tests of a long sync file may be spread over the lanes, see
+      `Deadheat.Lane.Piece`. Each of them then runs the `setup_all` of every module
+      of which it has a test. Tests that need another test of their file to run
+      before them can fail.
     * `:max_failures` is forced to `:infinity`: ExUnit stops reporting modules
       once it is reached.
     * A module with `use ExUnit.Case, register: false` never runs, as under
@@ -61,6 +65,7 @@ defmodule Deadheat.Lane do
   alias Deadheat.Lane.Formatter
   alias Deadheat.Lane.Level
   alias Deadheat.Lane.Loader
+  alias Deadheat.Lane.Piece
   alias Deadheat.Lane.Tracker
   alias Deadheat.Store
 
@@ -101,7 +106,9 @@ defmodule Deadheat.Lane do
            {:ok, shares} <- Store.fetch_shares(store, config.run_key, meta.lanes),
            {:ok, predictions} <- Store.fetch_predictions(store, config.run_key),
            :ok <- check_plan(meta, predictions) do
-        {:ok, tracker} = Tracker.start_link(store, config)
+        pieces = Piece.of_lane(shares, config.lane)
+        split = %{ms: meta.split_ms, pieces: Map.new(pieces, &{&1.file, &1.tests})}
+        {:ok, tracker} = Tracker.start_link(store, config, split)
         configuration = ExUnit.configuration()
 
         ExUnit.configure(
@@ -121,12 +128,17 @@ defmodule Deadheat.Lane do
         lane = %{
           claim: fn -> Store.claim(store, config.run_key, config.lane, limit) end,
           await_demand: fn -> Tracker.await_demand(tracker) end,
-          load: &load_unit(tracker, strict?, &1, &2, root),
+          load: &load_unit(tracker, strict?, &1, Loader.load(&2, root)),
           log: log,
           limited?: limit < meta.batches
         }
 
-        load = fn -> load_all(lane, {:share, config.lane}, share.files) end
+        load_share = fn ->
+          loaded = load_share(pieces, share.files, root)
+          load_unit(tracker, strict?, {:share, config.lane}, loaded)
+        end
+
+        load = fn -> load_all(lane, load_share, pieces ++ share.files) end
         with {:ok, result} <- run_holding_callbacks(opts, load), do: finish(tracker, result)
       end
 
@@ -134,9 +146,14 @@ defmodule Deadheat.Lane do
   end
 
   # The share is loaded first, but ExUnit holds its files back until loading ends.
-  defp load_all(lane, share, files) do
-    with {:ok, warned?} <- lane.load.(share, files),
-         do: pull(lane, count(files, warned?))
+  defp load_all(lane, load_share, files) do
+    with {:ok, warned?} <- load_share.(), do: pull(lane, count(files, warned?))
+  end
+
+  defp load_share(pieces, files, root) do
+    with {:ok, split, warns?} <- Piece.load(pieces, root),
+         {:ok, whole, warned?} <- Loader.load(files, root),
+         do: {:ok, split ++ whole, warns? or warned?}
   end
 
   # Runs the suite without its `after_suite` callbacks and returns them, as the lane
@@ -241,8 +258,8 @@ defmodule Deadheat.Lane do
 
   defp count(files, warned?), do: %{batches: 0, files: length(files), warnings?: warned?}
 
-  defp load_unit(tracker, strict?, unit, paths, root) do
-    with {:ok, files, warned?} <- Loader.load(paths, root) do
+  defp load_unit(tracker, strict?, unit, loaded) do
+    with {:ok, files, warned?} <- loaded do
       Tracker.loaded(tracker, unit, files, strict? and warned?)
       {:ok, warned?}
     end
@@ -326,6 +343,11 @@ defmodule Deadheat.Lane do
   defp describe(:missed_registration) do
     "ExUnit ran test modules that Deadheat did not see it register, so it cannot tell " <>
       "whether all have run. This version of Deadheat does not support Elixir #{System.version()}"
+  end
+
+  defp describe({:not_split, module}) do
+    "the tests of #{inspect(module)} that other lanes run could not be taken out. This " <>
+      "version of Deadheat does not support Elixir #{System.version()}"
   end
 
   defp describe({:missing_files, paths}) do

@@ -9,10 +9,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use redis::Commands;
 
 use crate::error::{Error, is_outage, tls_failure};
-use crate::planner::{File, Kind, Plan};
+use crate::planner::{File, Kind, Plan, SPLIT_MS};
 use crate::url;
 
-pub const LAYOUT: &str = "1";
+pub const LAYOUT: &str = "2";
 
 /// How long to wait for a connection that is ready to use.
 const CONNECT_LIMIT: Duration = Duration::from_secs(5);
@@ -173,7 +173,7 @@ impl Store {
                 .smembers(format!("{prefix}:branch:{branch}:failed"))
                 .query(&mut self.connection)?;
 
-        let files = paths
+        let mut files: Vec<File> = paths
             .into_iter()
             .zip(on_branch.iter().zip(&on_suite))
             .zip(&kinds)
@@ -187,8 +187,32 @@ impl Store {
                     Some(b"grouped") => Some(Kind::Grouped),
                     _ => None,
                 },
+                tests: Vec::new(),
             })
             .collect();
+
+        let sync = files.iter_mut().zip(&on_branch);
+        let sync: Vec<_> = sync
+            .filter(|(file, _)| file.kind == Some(Kind::Sync))
+            .collect();
+        if !sync.is_empty() {
+            let mut pipe = redis::pipe();
+            for (file, _) in &sync {
+                pipe.hgetall(format!("{prefix}:branch:{branch}:tests:{}", file.path));
+                pipe.hgetall(format!("{prefix}:tests:{}", file.path));
+            }
+            let tests: Vec<HashMap<Bytes, Bytes>> = pipe.query(&mut self.connection)?;
+            let mut tests = tests.into_iter();
+            for (file, on_branch) in sync {
+                let branch_tests = tests.next().unwrap_or_default();
+                let suite_tests = tests.next().unwrap_or_default();
+                // The branch last ran the file whole, and found it short.
+                if !branch_tests.is_empty() || on_branch.is_none() {
+                    file.tests = test_durations(suite_tests, branch_tests);
+                }
+            }
+        }
+
         let failed = failed.into_iter().map(String::from_utf8);
         Ok(History {
             files,
@@ -213,6 +237,7 @@ impl Store {
         meta.extend([
             ("batches", batches.len().to_string()),
             ("files", run.files.to_string()),
+            ("split_ms", SPLIT_MS.to_string()),
             ("created", created.to_string()),
         ]);
 
@@ -286,6 +311,19 @@ impl Store {
 
 fn run_name(run_key: &str, name: &str) -> String {
     format!("deadheat:{{{run_key}}}:{name}")
+}
+
+/// What the tests of a file took: what its branch recorded, else what the suite did.
+/// A run of the branch with a failure records only some of the tests.
+fn test_durations(
+    mut tests: HashMap<Vec<u8>, Vec<u8>>,
+    of_branch: HashMap<Vec<u8>, Vec<u8>>,
+) -> Vec<(String, u32)> {
+    tests.extend(of_branch);
+    let tests = tests.into_iter();
+    tests
+        .filter_map(|(test, ms)| Some((String::from_utf8(test).ok()?, duration(Some(&ms))?)))
+        .collect()
 }
 
 /// A value that is not a sensible duration counts as not recorded.

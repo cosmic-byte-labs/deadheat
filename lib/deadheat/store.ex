@@ -10,7 +10,7 @@ defmodule Deadheat.Store do
   alias Deadheat.Store.TLS
   alias Deadheat.Store.URL
 
-  @layout "1"
+  @layout "2"
   @run_ttl 604_800
   @branch_ttl 14 * 24 * 60 * 60
 
@@ -74,6 +74,18 @@ defmodule Deadheat.Store do
 
   @type batch :: %{files: [Path.t()], predicted_ms: non_neg_integer()}
 
+  @typedoc """
+  What one lane runs besides batches: whole files, and named tests of files that are
+  split. The owner of a file also runs the tests that no lane has by name.
+  """
+  @type share :: %{
+          files: [Path.t()],
+          pieces: [%{file: Path.t(), tests: [String.t()], owner?: boolean()}],
+          predicted_ms: non_neg_integer()
+        }
+
+  @type scope :: :trusted | {:branch, String.t()}
+
   @typedoc "What a lane finishes: a claimed batch or its fixed share."
   @type unit :: {:batch, index :: non_neg_integer()} | {:share, lane()}
 
@@ -83,7 +95,8 @@ defmodule Deadheat.Store do
           lanes: pos_integer(),
           batches: non_neg_integer(),
           files: non_neg_integer(),
-          files_sha256: String.t()
+          files_sha256: String.t(),
+          split_ms: non_neg_integer()
         }
 
   @type reason ::
@@ -186,13 +199,13 @@ defmodule Deadheat.Store do
   end
 
   @doc "Reads the fixed shares of all lanes, lane 1 first."
-  @spec fetch_shares(conn(), run_key(), pos_integer()) :: {:ok, [batch()]} | {:error, reason()}
+  @spec fetch_shares(conn(), run_key(), pos_integer()) :: {:ok, [share()]} | {:error, reason()}
   def fetch_shares(conn, run_key, lanes) do
     with {:ok, shares} <-
            command(conn, ["HMGET", run(run_key, "shares") | Enum.to_list(1..lanes)]) do
       if nil in shares,
         do: {:error, :share_not_found},
-        else: parse_batches(shares, "fixed share")
+        else: parse_all(shares, &parse_share/1)
     end
   end
 
@@ -200,7 +213,7 @@ defmodule Deadheat.Store do
   @spec fetch_predictions(conn(), run_key()) :: {:ok, [non_neg_integer()]} | {:error, reason()}
   def fetch_predictions(conn, run_key) do
     with {:ok, plan} <- command(conn, ["LRANGE", run(run_key, "plan"), 0, -1]),
-         {:ok, batches} <- parse_batches(plan, "batch"),
+         {:ok, batches} <- parse_all(plan, &parse_batch(&1, "batch")),
          do: {:ok, Enum.map(batches, & &1.predicted_ms)}
   end
 
@@ -256,17 +269,45 @@ defmodule Deadheat.Store do
 
   One measured at less than half or more than double its stored value replaces it.
   """
-  @spec record_durations(conn(), String.t(), :trusted | {:branch, String.t()}, [
-          {Path.t(), non_neg_integer()}
-        ]) :: :ok | {:error, reason()}
-  def record_durations(_conn, _suite, _scope, []), do: :ok
+  @spec record_durations(conn(), String.t(), scope(), [{Path.t(), non_neg_integer()}]) ::
+          :ok | {:error, reason()}
+  def record_durations(conn, suite, scope, durations),
+    do: record_ms(conn, scoped(suite, scope, "durations"), scope, durations)
 
-  def record_durations(conn, suite, scope, durations) do
-    {key, ttl} =
-      case scope do
-        :trusted -> {history(suite, "durations"), 0}
-        {:branch, branch} -> {history(suite, "branch:#{branch}:durations"), @branch_ttl}
-      end
+  @doc """
+  Records how long tests of a long sync file took, as `record_durations/4` does.
+
+  `planned` are the tests that this lane should have run, or `:all`. What the store
+  has of those that did not run is removed.
+  """
+  @spec record_tests(
+          conn(),
+          String.t(),
+          scope(),
+          Path.t(),
+          [{String.t(), non_neg_integer()}],
+          Enumerable.t(String.t()) | :all
+        ) :: :ok | {:error, reason()}
+  def record_tests(conn, suite, scope, path, tests, planned) do
+    key = scoped(suite, scope, "tests:" <> path)
+
+    with {:ok, known} <-
+           if(planned == :all, do: command(conn, ["HKEYS", key]), else: {:ok, planned}),
+         ran = Map.new(tests),
+         gone = Enum.reject(known, &is_map_key(ran, &1)),
+         :ok <- pipeline(conn, in_chunks(gone, &["HDEL", key | &1])),
+         do: record_ms(conn, key, scope, tests)
+  end
+
+  @doc "Removes what the store has about the tests of sync files that are not long."
+  @spec forget_tests(conn(), String.t(), scope(), [Path.t()]) :: :ok | {:error, reason()}
+  def forget_tests(conn, suite, scope, paths) do
+    keys = Enum.map(paths, &scoped(suite, scope, "tests:" <> &1))
+    pipeline(conn, in_chunks(keys, &["DEL" | &1]))
+  end
+
+  defp record_ms(conn, key, scope, durations) do
+    ttl = if scope == :trusted, do: 0, else: @branch_ttl
 
     commands =
       for pairs <- pairs(durations), do: eval_command(@record_durations, [key], [ttl | pairs])
@@ -277,8 +318,6 @@ defmodule Deadheat.Store do
   @doc "Records how ExUnit schedules each file."
   @spec record_kinds(conn(), String.t(), [{Path.t(), :async | :sync | :grouped}]) ::
           :ok | {:error, reason()}
-  def record_kinds(_conn, _suite, []), do: :ok
-
   def record_kinds(conn, suite, kinds) do
     key = history(suite, "kinds")
     pipeline(conn, for(pairs <- pairs(kinds), do: ["HSET", key | pairs]))
@@ -289,10 +328,8 @@ defmodule Deadheat.Store do
           :ok | {:error, reason()}
   def update_failed(conn, suite, branch, failed: failed, passed: passed) do
     key = history(suite, "branch:#{branch}:failed")
-    add = for paths <- Enum.chunk_every(failed, @files_per_command), do: ["SADD", key | paths]
-    remove = for paths <- Enum.chunk_every(passed, @files_per_command), do: ["SREM", key | paths]
 
-    case add ++ remove do
+    case in_chunks(failed, &["SADD", key | &1]) ++ in_chunks(passed, &["SREM", key | &1]) do
       [] -> :ok
       commands -> pipeline(conn, commands ++ [["EXPIRE", key, @branch_ttl]])
     end
@@ -364,6 +401,9 @@ defmodule Deadheat.Store do
   defp run(run_key, name), do: "deadheat:{#{run_key}}:#{name}"
   defp history(suite, name), do: "deadheat:{#{suite}}:#{name}"
 
+  defp scoped(suite, :trusted, name), do: history(suite, name)
+  defp scoped(suite, {:branch, branch}, name), do: history(suite, "branch:#{branch}:#{name}")
+
   defp unit_id({:batch, index}), do: "b#{index}"
   defp unit_id({:share, lane}), do: "s#{lane}"
 
@@ -374,9 +414,11 @@ defmodule Deadheat.Store do
   defp parse_meta(meta) do
     with %{"suite" => suite, "branch" => branch, "files_sha256" => files_sha256} <- meta,
          %{"lanes" => lanes, "batches" => batches, "files" => files} <- meta,
+         %{"split_ms" => split_ms} <- meta,
          {lanes, ""} <- Integer.parse(lanes),
          {batches, ""} <- Integer.parse(batches),
-         {files, ""} <- Integer.parse(files) do
+         {files, ""} <- Integer.parse(files),
+         {split_ms, ""} <- Integer.parse(split_ms) do
       {:ok,
        %{
          suite: suite,
@@ -384,7 +426,8 @@ defmodule Deadheat.Store do
          lanes: lanes,
          batches: batches,
          files: files,
-         files_sha256: files_sha256
+         files_sha256: files_sha256,
+         split_ms: split_ms
        }}
     else
       _ -> {:error, {:malformed, "run description"}}
@@ -401,12 +444,27 @@ defmodule Deadheat.Store do
     end
   end
 
-  defp parse_batches(jsons, what) do
-    parsed = Enum.map(jsons, &parse_batch(&1, what))
+  # The field "pieces" is left out when there are none.
+  defp parse_share(json) do
+    with {:ok, share} <- parse_batch(json, "fixed share"),
+         {:ok, pieces} <- parse_all(Map.get(JSON.decode!(json), "pieces", []), &parse_piece/1),
+         do: {:ok, Map.put(share, :pieces, pieces)}
+  end
+
+  defp parse_piece(%{"file" => file, "tests" => tests, "owner" => owner?}),
+    do: {:ok, %{file: file, tests: tests, owner?: owner?}}
+
+  defp parse_piece(_piece), do: {:error, {:malformed, "fixed share"}}
+
+  defp parse_all(values, parse) do
+    parsed = Enum.map(values, parse)
 
     with nil <- Enum.find(parsed, &match?({:error, _}, &1)),
-         do: {:ok, Enum.map(parsed, fn {:ok, batch} -> batch end)}
+         do: {:ok, Enum.map(parsed, fn {:ok, value} -> value end)}
   end
+
+  defp in_chunks(values, command),
+    do: values |> Enum.chunk_every(@files_per_command) |> Enum.map(command)
 
   # The paths and values of each command, in one flat list per command.
   defp pairs(values) do
@@ -424,6 +482,8 @@ defmodule Deadheat.Store do
   defp command(conn, command) do
     request(conn, fn -> Redix.command(conn, command, timeout: @timeout) end)
   end
+
+  defp pipeline(_conn, []), do: :ok
 
   defp pipeline(conn, commands) do
     with {:ok, results} <-

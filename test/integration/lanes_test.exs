@@ -328,6 +328,10 @@ defmodule Deadheat.LanesTest do
       assert map_size(ends) == 3
       {earliest, latest} = ends |> Map.values() |> Enum.min_max()
       assert latest - earliest < 3000, inspect(ends)
+      # From the first file loaded to the last test ended, 6 s of naps and more.
+      times = lane_times(conn, context.suite)
+      assert length(times) == 3
+      assert Enum.all?(times, &(&1 in 6000..20_000)), inspect(times)
       assert conn |> hash(key(run_key, "done")) |> map_size() == 36 + 3
     end
 
@@ -404,6 +408,27 @@ defmodule Deadheat.LanesTest do
       assert hash(conn, key(second.run_key, "done")) == %{"s1" => "passed", "s2" => "passed"}
       assert slow in Map.keys(hash(conn, tests))
       assert hash(conn, durations) == %{file => whole}
+    end
+
+    test "only a lane that ran all its work and passed records its time", context do
+      %{conn: conn, suite: suite, run_key: run_key} = context
+      files = [@plain_b, @failing, @sync]
+      seed = &Seed.run(conn, &1, batches: [[@plain_b]], shares: [[@sync, @failing]])
+      env = %{"DEADHEAT_BRANCH" => "main"}
+
+      seed.(run_key)
+      assert [{_, 2}] = run_lanes(context, 1, Map.put(env, "SUITE_FAIL", "1"), files)
+      # Run again it passes, but without the batch that it held.
+      assert [{_, 0}] = run_lanes(context, 1, env, files)
+      assert hash(conn, key(run_key, "done")) == %{"b0" => "passed", "s1" => "passed"}
+      assert lane_times(conn, suite) == nil
+
+      # What an after_suite callback does comes later.
+      second = %{context | run_key: "#{suite}:run:2"}
+      seed.(second.run_key)
+      assert [{_, 1}] = run_lanes(second, 1, Map.put(env, "SUITE_CALLBACK", "raise"), files)
+      assert [ms] = lane_times(conn, suite)
+      assert ms in 1..20_000
     end
 
     test "a lane does not come back for the batches it left, another lane runs them", context do
@@ -725,6 +750,11 @@ defmodule Deadheat.LanesTest do
       )
 
     mix(["deadheat.test" | args], env, project)
+  end
+
+  defp lane_times(conn, suite) do
+    json = Redix.command!(conn, ["GET", key(suite, "lane_ms")])
+    json && JSON.decode!(json)
   end
 
   # What each line of DEADHEAT_DEBUG says about the claim.

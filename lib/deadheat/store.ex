@@ -68,6 +68,12 @@ defmodule Deadheat.Store do
   return (#ARGV - 1) / 2
   """
 
+  @record_lane_time """
+  redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+  redis.call('EXPIRE', KEYS[1], ARGV[3])
+  return redis.call('HVALS', KEYS[1])
+  """
+
   @type conn :: pid()
   @type run_key :: String.t()
   @type lane :: pos_integer()
@@ -261,6 +267,47 @@ defmodule Deadheat.Store do
       {:ok, 1} -> {:ok, :applied}
       {:ok, 0} -> {:ok, :refused}
       {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc "Tells whether `lane` has claimed batches of the run, as when it is run again."
+  @spec holds_batches?(conn(), run_key(), lane()) :: {:ok, boolean()} | {:error, reason()}
+  def holds_batches?(conn, run_key, lane) do
+    lane = to_string(lane)
+
+    with {:ok, fields} <- command(conn, ["HGETALL", run(run_key, "holders")]) do
+      # The value of a field "claim:<id>" is the index of a batch, not a lane.
+      held? = fn [field, value] -> value == lane and not String.starts_with?(field, "claim:") end
+      {:ok, fields |> Enum.chunk_every(2) |> Enum.any?(held?)}
+    end
+  end
+
+  @doc """
+  Records how long `lane` ran its tests, in ms.
+
+  The times become the suite's when all `lanes` of the run have recorded theirs, so
+  the suite never has those of a part of a run or of two runs.
+  """
+  @spec record_lane_time(
+          conn(),
+          String.t(),
+          run_key(),
+          lane(),
+          lanes :: pos_integer(),
+          non_neg_integer()
+        ) :: :ok | {:error, reason()}
+  def record_lane_time(conn, suite, run_key, lane, lanes, ms) do
+    # Two commands, as the keys of a run and of a suite can be on different servers.
+    case eval(conn, @record_lane_time, [run(run_key, "lane_ms")], [lane, ms, @run_ttl]) do
+      {:ok, times} when length(times) == lanes ->
+        times = Enum.map(times, &String.to_integer/1)
+        pipeline(conn, [["SET", history(suite, "lane_ms"), JSON.encode!(times)]])
+
+      {:ok, _times} ->
+        :ok
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 

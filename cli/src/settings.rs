@@ -2,24 +2,23 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::num::{NonZeroU16, NonZeroU32};
+use std::num::NonZeroU16;
 
 use lexopt::prelude::*;
 
 use crate::error::Error;
-use crate::planner::DEFAULT_SPLIT_MS;
 
 pub const USAGE: &str = "\
 usage: deadheat start --lanes N --run-id ID [--attempt N] [--suite NAME]
                       [--branch NAME] [--redis-url URL]
-                      [--split-over SECONDS|off]
+                      [--split-tests auto|off]
                       [--files-from FILE | patterns...]
        deadheat check --mode pull|static [--run-key KEY] [--redis-url URL]
        deadheat --help | --version
 
-A sync file whose tests together take longer than --split-over seconds, by
-default 30, is split by test over the lanes. Set it to off when tests of one
-file depend on each other or when setup_all is costly.";
+A sync file is split by test over the lanes when its tests together take longer
+than the lanes took in the last run, and more than 30 seconds. Set --split-tests
+to off when tests of one file depend on each other or when setup_all is costly.";
 
 const DEFAULT_PATTERN: &str = "test/**/*_test.exs";
 
@@ -37,9 +36,8 @@ pub struct Start {
     pub run_key: String,
     pub lanes: NonZeroU16,
     pub files: FileSource,
-    /// A sync file whose tests together take longer is split by test. `None`
-    /// splits nothing.
-    pub split_ms: Option<u64>,
+    /// Whether a sync file that takes longer than the lanes did is split by test.
+    pub split_tests: bool,
     /// Without a store the run is static.
     pub store: Option<StoreSettings>,
 }
@@ -92,7 +90,7 @@ fn parse_start(
         "run-id",
         "attempt",
         "lanes",
-        "split-over",
+        "split-tests",
         "files-from",
     ];
     let Some(given) = Given::read(parser, &flags, env)? else {
@@ -124,18 +122,16 @@ fn parse_start(
     check_name("run ID", &run_id)?;
     check_name("attempt", &attempt)?;
 
-    let split_ms = match given.get("split-over", &["DEADHEAT_SPLIT_OVER"]) {
-        None => Some(DEFAULT_SPLIT_MS),
-        Some(value) if value == "off" => None,
-        Some(value) => {
-            let seconds: NonZeroU32 = value.parse().map_err(|_| {
-                Error::Usage(format!(
-                    "the time over which a file is split must be a whole number of seconds \
-                     from 1 to {}, or off, not {value:?}",
-                    NonZeroU32::MAX
-                ))
-            })?;
-            Some(u64::from(seconds.get()) * 1000)
+    let split_tests = match given
+        .get("split-tests", &["DEADHEAT_SPLIT_TESTS"])
+        .as_deref()
+    {
+        None | Some("auto") => true,
+        Some("off") => false,
+        Some(other) => {
+            return Err(Error::Usage(format!(
+                "splitting files by test must be auto or off, not {other:?}"
+            )));
         }
     };
 
@@ -166,7 +162,7 @@ fn parse_start(
         suite,
         lanes,
         files,
-        split_ms,
+        split_tests,
         store,
     }))
 }
@@ -309,7 +305,7 @@ mod tests {
         assert_eq!(settings.run_key, "default:7:1");
         assert_eq!(settings.lanes.get(), 4);
         assert_eq!(settings.store, None);
-        assert_eq!(settings.split_ms, Some(30_000));
+        assert!(settings.split_tests);
         assert_eq!(
             settings.files,
             FileSource::Patterns(vec!["test/**/*_test.exs".to_string()])
@@ -365,27 +361,26 @@ mod tests {
     }
 
     #[test]
-    fn the_time_over_which_files_are_split() {
-        let split_ms = |flag: &[&str], variable: &str| {
+    fn splitting_is_automatic_or_off() {
+        let split_tests = |flag: &[&str], variable: &str| {
             let args = [&["start", "--lanes=1", "--run-id=1"], flag].concat();
-            start(&args, &[("DEADHEAT_SPLIT_OVER", variable)]).split_ms
+            start(&args, &[("DEADHEAT_SPLIT_TESTS", variable)]).split_tests
         };
-        assert_eq!(split_ms(&[], ""), Some(30_000));
-        assert_eq!(split_ms(&[], "90"), Some(90_000));
-        assert_eq!(split_ms(&[], "off"), None);
-        assert_eq!(split_ms(&["--split-over", "5"], "off"), Some(5000));
-        assert_eq!(split_ms(&["--split-over=off"], "90"), None);
-        assert_eq!(
-            split_ms(&["--split-over=4294967295"], ""),
-            Some(4_294_967_295_000)
-        );
+        assert!(split_tests(&[], ""));
+        assert!(split_tests(&[], "auto"));
+        assert!(!split_tests(&[], " off\n"));
+        assert!(split_tests(&["--split-tests", "auto"], "off"));
+        assert!(!split_tests(&["--split-tests=off"], "auto"));
 
-        for value in ["0", "-1", "1.5", "30s", "on", "OFF", "4294967296"] {
+        for value in ["0", "30", "on", "OFF", "true"] {
             let args = ["start", "--lanes=1", "--run-id=1"];
-            let message = usage_error(&args, &[("DEADHEAT_SPLIT_OVER", value)]);
-            let expected = format!("or off, not {value:?}");
+            let message = usage_error(&args, &[("DEADHEAT_SPLIT_TESTS", value)]);
+            let expected = format!("must be auto or off, not {value:?}");
             assert!(message.contains(&expected), "{message}");
         }
+        // The setting that this one replaced.
+        let args = ["start", "--lanes=1", "--run-id=1", "--split-over=30"];
+        assert!(usage_error(&args, &[]).contains("--split-over"));
     }
 
     #[test]
@@ -441,8 +436,8 @@ mod tests {
                 "not both",
             ),
             (
-                vec!["start", "--lanes=1", "--run-id=1", "--split-over=0"],
-                "number of seconds from 1 to",
+                vec!["start", "--lanes=1", "--run-id=1", "--split-tests=30"],
+                "must be auto or off, not \"30\"",
             ),
             (vec!["start", "--floor", "1"], "--floor"),
             (vec!["plan"], "unknown command"),

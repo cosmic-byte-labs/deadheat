@@ -200,7 +200,7 @@ enum Then {
 /// The answer to what the client library sends on every new connection.
 const CONNECTED: &str = "+OK\r\n+OK\r\n";
 /// The answer to the question for the history of one file.
-const NO_HISTORY: &str = "*1\r\n$-1\r\n*1\r\n$-1\r\n*1\r\n$-1\r\n*0\r\n";
+const NO_HISTORY: &str = "*1\r\n$-1\r\n*1\r\n$-1\r\n*1\r\n$-1\r\n*0\r\n$-1\r\n";
 
 /// The answer to EXEC after a command that was refused.
 const PREVIOUS_ERRORS: &str = "-EXECABORT Transaction discarded because of previous errors.\r\n";
@@ -282,6 +282,7 @@ fn start_writes_the_plan_as_the_contract_says() {
         "deadheat: planned run {} for 2 lanes
   files:   4, of which 1 in fixed shares and 2 without a recorded duration
   batches: 3, of which 1 failed-first
+  split:   no file, as no lane time is known yet
 ",
         project.run_key()
     );
@@ -366,6 +367,7 @@ fn start_splits_a_long_sync_file_by_the_history_of_its_tests() {
         .hset(&branch_durations, "test/back_test.exs", 2000)
         // Only sync files are split.
         .hset_multiple(store.suite_key(&of_suite("kind")), &long)
+        .set(store.suite_key("lane_ms"), "[31000,29000]")
         .query(&mut store.connection)
         .unwrap();
 
@@ -373,7 +375,8 @@ fn start_splits_a_long_sync_file_by_the_history_of_its_tests() {
     assert!(output.status.success(), "{}", stderr(&output));
     let report = stderr(&output);
     assert!(
-        report.contains("5, of which 4 in fixed shares (2 split by test) and 0 without"),
+        report.contains("5, of which 4 in fixed shares and 0 without")
+            && report.contains("split:   2 files by test, expected lane time 30.0 s"),
         "{report}"
     );
     assert_eq!(
@@ -394,48 +397,65 @@ fn start_splits_a_long_sync_file_by_the_history_of_its_tests() {
 }
 
 #[test]
-fn start_splits_sync_files_over_the_given_time_or_not_at_all() {
-    // The time, the pieces, the note in the summary and what the lanes read.
-    for (over, split, note, split_ms) in [
-        ("34", true, " (1 split by test)", "34000"),
-        ("35", false, "", "35000"),
-        ("off", false, " (splitting by test is off)", "30000"),
+fn start_splits_only_files_longer_than_the_lanes_took() {
+    let by_42 = "1 file by test, expected lane time 42.0 s";
+    let unknown = "no file, as no lane time is known yet";
+    // What the lanes recorded, the setting, whether the long file is split and
+    // what the summary says. This run has 2 lanes.
+    for (lane_ms, setting, split, says) in [
+        (Some("[40000,44000]"), "auto", true, by_42),
+        // Lane 2 ran the long file and little else.
+        (Some("[23000,61000]"), "auto", true, by_42),
+        (Some("[22000,20000,61000,20000]"), "auto", true, by_42),
+        (Some("[84000]"), "auto", true, by_42),
+        (
+            Some("[60000,60000]"),
+            "auto",
+            false,
+            "0 files by test, expected lane time 60.0 s",
+        ),
+        (None, "auto", false, unknown),
+        (Some("junk"), "auto", false, unknown),
+        (Some("[40000,44000]"), "off", false, "off"),
     ] {
-        let files = ["test/long_test.exs", "test/other_test.exs"];
-        let project = Project::new("over", &files);
+        let files = ["test/long_test.exs", "test/shorter_test.exs"];
+        let project = Project::new("lane-time", &files);
         let Some(mut store) = TestStore::open(&project) else {
             return;
         };
-        // The duration of the long file is from before it was split.
-        let durations = [(files[0], 1000), (files[1], 2000)];
-        let tests = [("M test a", 20_000), ("M test b", 15_000)];
-        let _: () = redis::pipe()
-            .hset_multiple(store.suite_key("kinds"), &files.map(|file| (file, "sync")))
-            .hset_multiple(store.suite_key("durations"), &durations)
-            .hset_multiple(store.suite_key("tests:test/long_test.exs"), &tests)
-            .query(&mut store.connection)
-            .unwrap();
+        let long = [("M test a", 35_000), ("M test b", 25_000)];
+        let shorter = [("M test a", 20_000), ("M test b", 15_000)];
+        let mut pipe = redis::pipe();
+        pipe.hset_multiple(store.suite_key("kinds"), &files.map(|file| (file, "sync")))
+            .hset_multiple(store.suite_key("tests:test/long_test.exs"), &long)
+            .hset_multiple(store.suite_key("tests:test/shorter_test.exs"), &shorter);
+        if let Some(lane_ms) = lane_ms {
+            pipe.set(store.suite_key("lane_ms"), lane_ms);
+        }
+        let _: () = pipe.query(&mut store.connection).unwrap();
 
-        let output = project.start(&store.url, &["--split-over", over]);
+        let output = project.start(&store.url, &["--split-tests", setting]);
         assert!(output.status.success(), "{}", stderr(&output));
         let report = stderr(&output);
-        let expected = format!("2, of which 2 in fixed shares{note} and 0 without");
-        assert!(report.contains(&expected), "{report}");
-        assert_eq!(store.hash(&store.run_key("meta"))["split_ms"], split_ms);
+        assert!(
+            report.ends_with(&format!("\n  split:   {says}\n")),
+            "{report}"
+        );
+        // The lanes go on recording the tests of long files.
+        assert_eq!(store.hash(&store.run_key("meta"))["split_ms"], "30000");
 
         let shares = store.hash(&store.run_key("shares"));
+        let of_shorter = r#""files":["test/shorter_test.exs"]"#;
+        assert!(shares.values().any(|share| share.contains(of_shorter)));
         if split {
-            assert!(shares.values().all(|share| share.contains("pieces")));
-            continue;
+            let of_long = r#""pieces":[{"file":"test/long_test.exs""#;
+            assert!(shares.values().all(|share| share.contains(of_long)));
+        } else {
+            assert_eq!(
+                shares["1"],
+                r#"{"files":["test/long_test.exs"],"predicted_ms":60100}"#
+            );
         }
-        assert_eq!(
-            shares["1"],
-            r#"{"files":["test/long_test.exs"],"predicted_ms":35100}"#
-        );
-        assert_eq!(
-            shares["2"],
-            r#"{"files":["test/other_test.exs"],"predicted_ms":2100}"#
-        );
     }
 }
 
@@ -512,6 +532,7 @@ fn nothing_left_under_the_run_key_survives_a_start() {
         .hset(store.run_key("shares"), "9", "old")
         .set(store.run_key("next"), 5)
         .hset(store.run_key("holders"), "0", "1")
+        .hset(store.run_key("lane_ms"), "3", "1000")
         // Of another type than it should have.
         .set(store.run_key("done"), "old")
         .query(&mut store.connection)
@@ -525,7 +546,7 @@ fn nothing_left_under_the_run_key_survives_a_start() {
     assert_eq!(store.hash(&store.run_key("shares")).len(), 2);
     let next: String = store.connection.get(store.run_key("next")).unwrap();
     assert_eq!(next, "0");
-    for name in ["holders", "done"] {
+    for name in ["holders", "done", "lane_ms"] {
         let exists: bool = store.connection.exists(store.run_key(name)).unwrap();
         assert!(!exists, "{name}");
     }
@@ -810,7 +831,7 @@ fn a_store_that_is_busy_makes_start_static_and_check_fail() {
         for report in [
             // At AUTH, at the history, at WATCH and at the look at `meta`.
             start(":secret@", "", &[&format!("{line}{CONNECTED}")]),
-            start("", "", &[CONNECTED, &line.repeat(4)]),
+            start("", "", &[CONNECTED, &line.repeat(5)]),
             start("", "", &[CONNECTED, NO_HISTORY, &line]),
             start("", "", &[CONNECTED, NO_HISTORY, "+OK\r\n", &line]),
             // At every command in the transaction, and at EXEC alone: as a
@@ -862,7 +883,7 @@ fn a_store_that_refuses_makes_start_fail() {
         (
             "",
             "",
-            &[&no_auth.repeat(2), &no_auth.repeat(4)],
+            &[&no_auth.repeat(2), &no_auth.repeat(5)],
             "NOAUTH Authentication required.",
         ),
         (

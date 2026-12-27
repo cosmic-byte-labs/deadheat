@@ -43,11 +43,12 @@ All durations are whole milliseconds, stored as decimal strings.
 | `S:branch:<branch>:durations` | Hash | path → ms. Written by runs on any other branch | 14 days, reset on each write |
 | `S:branch:<branch>:failed` | Set | paths that failed when this branch last ran them whole | 14 days, reset on each write |
 | `S:tests:<path>` | Hash | test → ms, for a long sync file. Written by runs on the trusted branch | None |
+| `S:lane_ms` | String | JSON array with the time of each lane of one run, in ms and in no order: `[41000,43500]`. Written by every run in which all lanes passed | None |
 | `S:branch:<branch>:tests:<path>` | Hash | test → ms, for a long sync file. Written by runs on any other branch | 14 days, reset on each write |
 
-A lane on the trusted branch writes `S:durations` and `S:tests:<path>` (see the
-last section for what counts). Any other lane writes the keys of its branch
-instead. Both write `S:kinds` and their own branch's failed set.
+A lane on the trusted branch writes `S:durations` and `S:tests:<path>` (see
+"Record durations" for what counts). Any other lane writes the keys of its branch
+instead. Both write `S:kinds`, `S:lane_ms` and their own branch's failed set.
 
 A file's kind is `grouped` when any of its modules is async with a group,
 otherwise `sync` when any of its modules is not async, otherwise `async`.
@@ -74,6 +75,7 @@ and one duration, the sum over all sets of parameters.
 | `R:next` | String | Index of the next batch to hand out. Starts at `0` | start, claim |
 | `R:holders` | Hash | batch index → lane that claimed it, and `claim:<id>` → index of the batch that this claim was given | claim |
 | `R:done` | Hash | `b<index>` or `s<lane>` → `passed` or `failed` | done |
+| `R:lane_ms` | Hash | lane → ms that it ran | lanes, see "Record lane times" |
 
 A batch is `{"files":["test/a_test.exs"],"predicted_ms":5000,"failed_first":false}`.
 A share is `{"files":["test/b_test.exs"],"predicted_ms":1200}`.
@@ -82,14 +84,10 @@ batch. `predicted_ms` is the sum of the weights of the files and pieces (see "Th
 planner"), so it includes 100 ms for loading each of them. The lanes work out
 from it when to stop claiming (see "Level lanes").
 
-`split_ms` is the setting `--split-over` in milliseconds, by default 30000. The lanes
-read it from the run, so that they agree with the planner on which files are long. With
-splitting off it is 30000 too: the lanes still record the tests of long files, so that
-the next run with splitting on can use them.
-
-The tests of a file are known only once a run has found it long. So after the setting is
-lowered, or turned on at less than 30 seconds, it takes one run to record the files that
-are now long, and the run after that splits them.
+`split_ms` is 30000. It is not a setting. The lanes read it from the run, so that they
+agree with the planner on which files are long. Only long files can be split, and with
+splitting off the lanes still record their tests, so that the next run with splitting on
+can use them.
 
 ### Pieces
 
@@ -120,8 +118,9 @@ Splitting a file has a price:
 - Tests that depend on other tests of their file can break, as those may run on
   another lane.
 
-Where one of these matters, raise the time or turn splitting off: `deadheat start
---split-over off`, or `DEADHEAT_SPLIT_OVER=off`. The setting holds for all files of the
+So a file is split only when it is longer than the lanes are going to run (see "The
+planner"). Where the price still matters, turn splitting off: `deadheat start
+--split-tests off`, or `DEADHEAT_SPLIT_TESTS=off`. The setting holds for all files of the
 run. With `off` the plan has no pieces, and as the lanes follow the plan, they need no
 setting of their own.
 
@@ -129,13 +128,13 @@ setting of their own.
 
 `deadheat start` writes `R:meta`, `R:plan`, `R:shares` and `R:next` in one
 `MULTI`/`EXEC` and sets their lifetimes. The same transaction first deletes
-all six run keys, so nothing left under the run key survives.
+all seven run keys, so nothing left under the run key survives.
 
 `files_sha256` is the lowercase hex SHA-256 of the run's paths, sorted
 bytewise and each followed by a newline. If `R:meta` already exists, start
 writes nothing. When the existing `layout`, `suite`, `branch`, `lanes` and
 `files_sha256` equal its own, it reports the existing run as mode `pull`:
-starting twice with one run key is harmless. `--split-over` is not compared: the plan
+starting twice with one run key is harmless. `--split-tests` is not compared: the plan
 that was written first stands. When any differs, two
 different jobs are using one run key, and start fails and says to give each
 its own suite name.
@@ -185,8 +184,9 @@ than `1` also fails the lane, with a message to update.
 ### Level lanes
 
 Fixed shares cannot be pulled, and one long file can make a share much heavier than
-the others: a sync file whose tests have not been timed yet, a sync file with one long
-test, a grouped file or, with splitting off, any long sync file. The lane that
+the others: a sync file that is not split because it is shorter than the lanes run, because
+too little is recorded yet or because splitting is off, a sync file with one long test,
+or a grouped file. The lane that
 has it takes less from the queue instead. Before its first claim each lane reads all of
 `R:shares` and the `predicted_ms` of all batches and works out a limit:
 
@@ -337,6 +337,40 @@ A file's duration is the time from `module_started` to `module_finished`,
 summed over the modules it defined. A file has failed when one of its
 modules has failed or one of its tests is failed or invalid.
 
+### Record lane times
+
+A lane's time runs from when it starts to load its first test file to when its last
+test has ended. Compiling the project and the `after_suite` callbacks that it holds
+back are not in it.
+
+After the history of its share, and before the callbacks, a lane records its time.
+`KEYS` = `R:lane_ms`. `ARGV` = lane, ms, lifetime in seconds. Answers the times of
+all lanes that have recorded one.
+
+```lua
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+redis.call('EXPIRE', KEYS[1], ARGV[3])
+return redis.call('HVALS', KEYS[1])
+```
+
+When the answer has as many times as the run has lanes, the lane sets `S:lane_ms` to
+them. That replaces the whole value, so it never mixes two runs, holds no lane that a
+later run does not have, and its length is the number of lanes of its run.
+
+A lane records no time when that would say too little:
+
+- when it did not get to the end of its tests or one of them failed. A `setup_all`
+  that fails, for one, takes all tests of its module along;
+- when it had claimed batches of this run before it started, as `R:holders` tells.
+  It is then run again, and does not get those batches a second time. A lane that is
+  run again and had claimed none does all its work again, and records it.
+
+A run with such a lane leaves `S:lane_ms` as it was.
+
+The times are the suite's, whatever the branch. They follow from the size of the suite
+and the machines, which branches share, and are replaced whole by the next run. A wrong
+one only decides whether a file is split, never which tests run.
+
 ### Check
 
 `deadheat check` reads `R:meta`, `R:plan`, `R:shares`, `R:holders` and
@@ -378,13 +412,23 @@ Runs in `deadheat start`.
 2. **Kinds.** A file whose kind is `sync` or `grouped` goes to the fixed
    shares. Every other file, including one with no recorded kind, is
    pulled.
-3. **Fixed shares.** A sync file whose tests add up to more than `split_ms` is
-   replaced by its tests. The weight of a test is its duration. Sort the fixed
+3. **Fixed shares.** A sync file whose tests add up to more than the lane time, and
+   to more than `split_ms`, is replaced by its tests. The weight of a test is its duration. Sort the fixed
    files and these tests by weight, largest first, ties by path hash and then by
    the name of the test. Give each to the lane whose share is lightest so far,
    ties to the lower lane number. The first test of a file that a lane gets adds
-   100 ms for loading the file. With `--split-over off` no file is replaced: a long
-   one is given whole, with the weight from step 1.
+   100 ms for loading the file. A file that is not replaced is given whole, with the
+   weight from step 1.
+
+   The lane time is the median of `S:lane_ms`, for an even number the mean of the two
+   in the middle. When that run had another number of lanes, it is multiplied by the
+   old number and divided by the new one. Without `S:lane_ms`, or when it cannot be
+   read, and with `--split-tests off`, no file is replaced.
+
+   A file shorter than the lane time does not make the run longer: its lane claims
+   less and ends with the others (see "Level lanes"). A longer one keeps its lane
+   busy after the others have ended. That lane does not raise the median as it would
+   the maximum, so the file is found to be longer. The decision is one run behind.
 
    The tests of a file that one lane has are its piece. The lowest lane with a
    piece is the owner. When one lane has all tests of a file, it gets the whole
@@ -450,7 +494,7 @@ deadheat check
 | Run ID | `--run-id` | `DEADHEAT_RUN_ID`, then `GITHUB_RUN_ID` | required |
 | Attempt | `--attempt` | `DEADHEAT_ATTEMPT`, then `GITHUB_RUN_ATTEMPT` | `1` |
 | Lanes | `--lanes` | `DEADHEAT_LANES` | required |
-| Split sync files whose tests take longer than | `--split-over SECONDS`, or `off` | `DEADHEAT_SPLIT_OVER` | `30` |
+| Split sync files that are longer than a lane | `--split-tests auto\|off` | `DEADHEAT_SPLIT_TESTS` | `auto` |
 | File list | `--files-from FILE` (`-` for standard input, one path per line) | | the patterns, default `test/**/*_test.exs` |
 | Run key (check) | `--run-key` | `DEADHEAT_RUN_KEY` | required in pull mode |
 | Mode (check) | `--mode` | `DEADHEAT_MODE` | required |

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use redis::Commands;
 
 use crate::error::{Error, is_outage, tls_failure};
-use crate::planner::{File, Kind, Plan};
+use crate::planner::{File, Kind, Plan, SPLIT_FLOOR_MS};
 use crate::url;
 
 pub const LAYOUT: &str = "1";
@@ -26,10 +26,13 @@ pub struct Store {
     connection: redis::Connection,
 }
 
-/// What earlier runs recorded about this run's files.
+/// What earlier runs recorded.
 pub struct History {
+    /// This run's files.
     pub files: Vec<File>,
     pub failed: HashSet<String>,
+    /// How long each lane of the last complete run took, or nothing.
+    pub lane_ms: Vec<u32>,
 }
 
 pub struct NewRun<'a> {
@@ -39,8 +42,6 @@ pub struct NewRun<'a> {
     pub lanes: NonZeroU16,
     pub files: usize,
     pub files_sha256: &'a str,
-    /// The lanes record the tests of sync files that take longer than this.
-    pub split_ms: u64,
 }
 
 impl NewRun<'_> {
@@ -167,13 +168,14 @@ impl Store {
         // As bytes, because whatever cannot be read counts as not recorded.
         type Bytes = Vec<u8>;
         type Column = Vec<Option<Bytes>>;
-        let (on_branch, on_suite, kinds, failed): (Column, Column, Column, Vec<Bytes>) =
-            redis::pipe()
-                .hmget(format!("{prefix}:branch:{branch}:durations"), &paths)
-                .hmget(format!("{prefix}:durations"), &paths)
-                .hmget(format!("{prefix}:kinds"), &paths)
-                .smembers(format!("{prefix}:branch:{branch}:failed"))
-                .query(&mut self.connection)?;
+        type Answers = (Column, Column, Column, Vec<Bytes>, Option<Bytes>);
+        let (on_branch, on_suite, kinds, failed, lane_ms): Answers = redis::pipe()
+            .hmget(format!("{prefix}:branch:{branch}:durations"), &paths)
+            .hmget(format!("{prefix}:durations"), &paths)
+            .hmget(format!("{prefix}:kinds"), &paths)
+            .smembers(format!("{prefix}:branch:{branch}:failed"))
+            .get(format!("{prefix}:lane_ms"))
+            .query(&mut self.connection)?;
 
         let mut files: Vec<File> = paths
             .into_iter()
@@ -216,9 +218,11 @@ impl Store {
         }
 
         let failed = failed.into_iter().map(String::from_utf8);
+        let lane_ms = lane_ms.and_then(|json| serde_json::from_slice(&json).ok());
         Ok(History {
             files,
             failed: failed.filter_map(Result::ok).collect(),
+            lane_ms: lane_ms.unwrap_or_default(),
         })
     }
 
@@ -239,12 +243,14 @@ impl Store {
         meta.extend([
             ("batches", batches.len().to_string()),
             ("files", run.files.to_string()),
-            ("split_ms", run.split_ms.to_string()),
+            ("split_ms", SPLIT_FLOOR_MS.to_string()),
             ("created", created.to_string()),
         ]);
 
-        let keys = ["meta", "plan", "shares", "next", "holders", "done"]
-            .map(|name| run_name(run.run_key, name));
+        let names = [
+            "meta", "plan", "shares", "next", "holders", "done", "lane_ms",
+        ];
+        let keys = names.map(|name| run_name(run.run_key, name));
         let [meta_key, plan_key, shares_key, next_key, ..] = &keys;
         let lifetime = i64::from(RUN_LIFETIME_SECONDS);
 

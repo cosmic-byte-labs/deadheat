@@ -44,8 +44,9 @@ defmodule Mix.Tasks.Deadheat.Test do
 
   ## Long sync files
 
-  When the tests of a sync file took more than 30 seconds together, the next plan may
-  spread them over the lanes. This lane then runs only its own tests of the file and
+  When the tests of a sync file took more than 30 seconds together, and longer than the
+  lanes ran, the next plan may spread them over the lanes (`deadheat start
+  --split-tests off` prevents it). This lane then runs only its own tests of the file and
   does not mention the others. `setup_all` runs on each of these lanes, and a test
   that needs another test of the file to run before it can fail.
 

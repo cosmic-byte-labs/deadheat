@@ -29,8 +29,8 @@ defmodule Deadheat.Lane.Tracker do
 
   @typedoc """
   What the plan says about splitting: `ms` is how long the tests of a sync file must
-  take together for it to be split, `pieces` the tests that this lane has of each file
-  that is split in this run.
+  take together for each of them to be recorded, `pieces` the tests that this lane has
+  of each file that is split in this run.
   """
   @type split :: %{ms: non_neg_integer(), pieces: %{Path.t() => Enumerable.t(String.t())}}
 

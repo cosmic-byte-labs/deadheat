@@ -51,13 +51,14 @@ fn plan_run(
 ) -> Result<String, Error> {
     let files_sha256 = files_sha256(&paths);
     let history = store.history(&settings.suite, branch, paths)?;
+    let lane_time = planner::lane_time(&history.lane_ms, settings.lanes);
     let plan = planner::plan(
         &history.files,
         &history.failed,
         settings.lanes,
         planner::default_divisor(settings.lanes),
         planner::DEFAULT_FLOOR_MS,
-        settings.split_ms,
+        lane_time.filter(|_| settings.split_tests),
     );
     let run = NewRun {
         run_key: &settings.run_key,
@@ -66,11 +67,9 @@ fn plan_run(
         lanes: settings.lanes,
         files: history.files.len(),
         files_sha256: &files_sha256,
-        // With splitting off the lanes still record tests, for when it is on again.
-        split_ms: settings.split_ms.unwrap_or(planner::DEFAULT_SPLIT_MS),
     };
     match store.write_plan(&run, &plan)? {
-        Written::New => Ok(summary(settings, &history.files, &plan)),
+        Written::New => Ok(summary(settings, &history.files, lane_time, &plan)),
         Written::Existing(meta) => {
             same_run(&run, &meta)?;
             Ok(format!(
@@ -121,24 +120,33 @@ fn same_run(run: &NewRun, meta: &HashMap<String, String>) -> Result<(), Error> {
     )))
 }
 
-fn summary(settings: &Start, files: &[planner::File], plan: &Plan) -> String {
+fn summary(
+    settings: &Start,
+    files: &[planner::File],
+    lane_time: Option<u64>,
+    plan: &Plan,
+) -> String {
     let failed_first = plan.batches.iter().filter(|b| b.failed_first).count();
     let whole: usize = plan.shares.iter().map(|share| share.files.len()).sum();
     let pieces = plan.shares.iter().flat_map(|share| &share.pieces);
     let split = pieces.filter(|piece| piece.owner).count();
     let fixed = whole + split;
-    let split = if settings.split_ms.is_none() {
-        " (splitting by test is off)".to_string()
-    } else if split > 0 {
-        format!(" ({split} split by test)")
-    } else {
-        String::new()
+    let split = match lane_time {
+        _ if !settings.split_tests => "off".to_string(),
+        _ if settings.lanes.get() == 1 => "no file, as there is one lane".to_string(),
+        None => "no file, as no lane time is known yet".to_string(),
+        Some(ms) => {
+            let files = count(split, "file", "files");
+            let (seconds, tenths) = (ms / 1000, ms % 1000 / 100);
+            format!("{files} by test, expected lane time {seconds}.{tenths} s")
+        }
     };
     let unknown = files.iter().filter(|f| f.duration_ms.is_none()).count();
     format!(
         "planned run {} for {}
-  files:   {}, of which {fixed} in fixed shares{split} and {unknown} without a recorded duration
-  batches: {}, of which {failed_first} failed-first",
+  files:   {}, of which {fixed} in fixed shares and {unknown} without a recorded duration
+  batches: {}, of which {failed_first} failed-first
+  split:   {split}",
         settings.run_key,
         count(settings.lanes.get().into(), "lane", "lanes"),
         files.len(),

@@ -42,7 +42,7 @@ defmodule Deadheat.Lane do
     * ExUnit runs sync modules and async groups only after loading has ended.
       The planner puts files known to hold them in the fixed shares. Unknown
       ones are pulled, never delay a claim, and run at the end of the lane.
-    * The tests of a long sync file may be spread over the lanes, see
+    * The tests of a sync file that is longer than a lane may be spread over the lanes, see
       `Deadheat.Lane.Piece`. Each of them then runs the `setup_all` of every module
       of which it has a test. Tests that need another test of their file to run
       before them can fail.
@@ -105,6 +105,7 @@ defmodule Deadheat.Lane do
            :ok <- check_files(meta, files),
            {:ok, shares} <- Store.fetch_shares(store, config.run_key, meta.lanes),
            {:ok, predictions} <- Store.fetch_predictions(store, config.run_key),
+           {:ok, again?} <- Store.holds_batches?(store, config.run_key, config.lane),
            :ok <- check_plan(meta, predictions) do
         pieces = Piece.of_lane(shares, config.lane)
         split = %{ms: meta.split_ms, pieces: Map.new(pieces, &{&1.file, &1.tests})}
@@ -139,7 +140,10 @@ defmodule Deadheat.Lane do
         end
 
         load = fn -> load_all(lane, load_share, pieces ++ share.files) end
-        with {:ok, result} <- run_holding_callbacks(opts, load), do: finish(tracker, result)
+        record_time = fn stats, ms -> record_time(store, config, again?, stats, ms) end
+
+        with {:ok, result} <- run_holding_callbacks(opts, load),
+             do: finish(tracker, record_time, result)
       end
 
     format_error(result)
@@ -160,28 +164,44 @@ defmodule Deadheat.Lane do
   # has yet to record what the tests did. Test files can register some too, so they
   # are taken when all files are loaded, which is before ExUnit looks for them.
   defp run_holding_callbacks(opts, load) do
-    run_suite(opts, fn ->
-      with {:ok, counts} <- load.() do
-        callbacks = Application.fetch_env!(:ex_unit, :after_suite)
-        ExUnit.configure(after_suite: [])
-        {:ok, Map.put(counts, :after_suite, callbacks)}
-      end
-    end)
+    started = now()
+
+    result =
+      run_suite(opts, fn ->
+        with {:ok, counts} <- load.() do
+          callbacks = Application.fetch_env!(:ex_unit, :after_suite)
+          ExUnit.configure(after_suite: [])
+          {:ok, Map.put(counts, :after_suite, callbacks)}
+        end
+      end)
+
+    with {:ok, result} <- result, do: {:ok, Map.put(result, :ms, now() - started)}
   end
 
   # Records everything before the callbacks, as one that raises ends the lane.
-  defp finish(tracker, result) do
-    {callbacks, result} = Map.pop!(result, :after_suite)
+  defp finish(tracker, record_time, result) do
+    {%{after_suite: callbacks, ms: ms}, result} = Map.split(result, [:after_suite, :ms])
 
-    case Tracker.finish(tracker) do
-      :ok ->
-        run_callbacks(callbacks, result.stats)
-        with :ok <- Tracker.confirm_share(tracker), do: {:ok, result}
-
+    with :ok <- Tracker.finish(tracker),
+         :ok <- record_time.(result.stats, ms) do
+      run_callbacks(callbacks, result.stats)
+      with :ok <- Tracker.confirm_share(tracker), do: {:ok, result}
+    else
       error ->
         run_callbacks_apart(callbacks, result.stats)
         error
     end
+  end
+
+  # The next start step splits files that take longer than the lanes did. A failure
+  # can cut tests short, and a lane that is run again does not get its batches again:
+  # their times would say too little.
+  defp record_time(_store, _config, true, _stats, _ms), do: :ok
+  defp record_time(_store, _config, _again?, %{failures: n}, _ms) when n > 0, do: :ok
+
+  defp record_time(store, config, _again?, _stats, ms) do
+    %{suite: suite, run_key: run_key, lane: lane, lanes: lanes} = config
+    Store.record_lane_time(store, suite, run_key, lane, lanes, ms)
   end
 
   # In a linked task, as ExUnit runs them. In the lane's own process one that exits

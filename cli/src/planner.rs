@@ -20,15 +20,26 @@ const FALLBACK_DURATION_MS: u32 = 1000;
 /// a CI machine is slower.
 const LOAD_MS: u64 = 100;
 
-/// A sync file whose tests together take longer than this is split by test, unless
-/// the caller sets another time.
-pub const DEFAULT_SPLIT_MS: u64 = 30_000;
+/// The lanes record the tests of sync files whose tests together take longer than
+/// this. No other file is split, however short the lanes are.
+pub const SPLIT_FLOOR_MS: u64 = 30_000;
 
 const TWO: NonZeroU64 = NonZeroU64::new(2).unwrap();
 
 /// A batch aims for this fraction of the work that is left: half a lane's part.
 pub fn default_divisor(lanes: NonZeroU16) -> NonZeroU64 {
     NonZeroU64::from(lanes).saturating_mul(TWO)
+}
+
+/// How long a lane is going to take, given what each lane of an earlier run took:
+/// the median, scaled when that run had another number of lanes. `None` when
+/// nothing is recorded.
+///
+/// A lane that has to run a file longer than the others last does not raise the
+/// median, so the file is found to be longer than it.
+pub fn lane_time(recorded: &[u32], lanes: NonZeroU16) -> Option<u64> {
+    let median = u64::from(median(recorded.to_vec())?);
+    Some(median * recorded.len() as u64 / u64::from(lanes.get()))
 }
 
 /// A test file with what earlier runs recorded about it.
@@ -92,16 +103,18 @@ struct Weighted<'a> {
 }
 
 /// Plans `files`, which must hold each path once. `failed` may name files that
-/// are not part of this run. A sync file whose tests together take longer than
-/// `split_ms` is split by test, and none is without it.
+/// are not part of this run. A sync file is split by test when its tests together
+/// take longer than `lane_time_ms`: a lane that ran it whole would end after the
+/// others, however few batches it claims. Without that time none is split.
 pub fn plan(
     files: &[File],
     failed: &HashSet<String>,
     lanes: NonZeroU16,
     divisor: NonZeroU64,
     floor_ms: u64,
-    split_ms: Option<u64>,
+    lane_time_ms: Option<u64>,
 ) -> Plan {
+    let split_over = lane_time_ms.map(|ms| ms.max(SPLIT_FLOOR_MS));
     let default = median(files.iter().filter_map(|file| file.duration_ms).collect())
         .unwrap_or(FALLBACK_DURATION_MS);
 
@@ -114,7 +127,7 @@ pub fn plan(
         };
         // The duration of a file that was split in earlier runs is out of date.
         let of_tests: u64 = file.tests.iter().map(|(_, ms)| u64::from(*ms)).sum();
-        if file.kind == Some(Kind::Sync) && split_ms.is_some_and(|limit| of_tests > limit) {
+        if file.kind == Some(Kind::Sync) && split_over.is_some_and(|limit| of_tests > limit) {
             group.extend(file.tests.iter().map(|(test, ms)| Weighted {
                 path: &file.path,
                 test: Some(test),
@@ -315,14 +328,15 @@ mod tests {
     }
 
     fn plan_with_defaults(files: &[File], failed: &[&str], lanes: u16) -> Plan {
-        plan_splitting(files, failed, lanes, Some(DEFAULT_SPLIT_MS))
+        // So short that every file over the floor is split.
+        plan_after(Some(0), files, failed, lanes)
     }
 
-    fn plan_splitting(files: &[File], failed: &[&str], lanes: u16, split_ms: Option<u64>) -> Plan {
+    fn plan_after(lane_time: Option<u64>, files: &[File], failed: &[&str], lanes: u16) -> Plan {
         let lanes = NonZeroU16::new(lanes).unwrap();
         let failed = paths(failed).into_iter().collect();
         let divisor = default_divisor(lanes);
-        plan(files, &failed, lanes, divisor, DEFAULT_FLOOR_MS, split_ms)
+        plan(files, &failed, lanes, divisor, DEFAULT_FLOOR_MS, lane_time)
     }
 
     /// Input for the hand-worked plan. Known durations, sorted: 900 x4,
@@ -585,7 +599,7 @@ mod tests {
 
     #[test]
     fn a_file_is_whole_when_it_is_short_or_one_lane_has_all_of_it() {
-        // Not longer than the threshold. It weighs what its tests take.
+        // Not longer than the floor. It weighs what its tests take.
         let short = tested("a", &[("M a", 20_000), ("M b", 10_000)]);
         let plan = plan_with_defaults(&[short], &[], 2);
         assert_eq!(plan.shares, [share(&["a"], 30_100), share(&[], 0)]);
@@ -600,24 +614,45 @@ mod tests {
     }
 
     #[test]
-    fn files_are_split_over_the_given_time_or_not_at_all() {
+    fn only_files_longer_than_a_lane_are_split() {
         let files = [
-            tested("long", &[("M a", 20_000), ("M b", 18_000)]),
-            tested("short", &[("M a", 9000), ("M b", 9000)]),
+            tested("long", &[("M a", 50_000), ("M b", 40_000)]),
+            tested("short", &[("M a", 25_000), ("M b", 15_000)]),
+            tested("tiny", &[("M a", 15_000), ("M b", 15_000)]),
         ];
-        let pieces = |split_ms| -> Vec<usize> {
-            let shares = plan_splitting(&files, &[], 2, split_ms).shares;
-            shares.iter().map(|share| share.pieces.len()).collect()
+        let split = |lane_time| {
+            let shares = plan_after(lane_time, &files, &[], 2).shares;
+            let pieces = shares.into_iter().flat_map(|share| share.pieces);
+            let files: BTreeSet<_> = pieces.map(|piece| piece.file).collect();
+            Vec::from_iter(files)
         };
-        assert_eq!(pieces(Some(17_999)), [2, 2]);
-        assert_eq!(pieces(Some(18_000)), [1, 1]);
-        assert_eq!(pieces(Some(37_999)), [1, 1]);
+        assert_eq!(split(Some(89_999)), paths(&["long"]));
+        assert_eq!(split(Some(40_000)), paths(&["long"]));
+        assert_eq!(split(Some(39_999)), paths(&["long", "short"]));
+        // Never a file of 30 s.
+        assert_eq!(split(Some(1)), paths(&["long", "short"]));
 
         // Whole files weigh what their tests take.
-        let whole = [share(&["long"], 38_100), share(&["short"], 18_100)];
-        for split_ms in [Some(38_000), None] {
-            assert_eq!(plan_splitting(&files, &[], 2, split_ms).shares, whole);
+        let whole = [share(&["long"], 90_100), share(&["short", "tiny"], 70_200)];
+        for lane_time in [Some(90_000), None] {
+            assert_eq!(plan_after(lane_time, &files, &[], 2).shares, whole);
         }
+    }
+
+    #[test]
+    fn the_lane_time_is_the_median_scaled_to_the_number_of_lanes() {
+        let lane_time =
+            |recorded: &[u32], lanes| super::lane_time(recorded, NonZeroU16::new(lanes).unwrap());
+        assert_eq!(lane_time(&[], 4), None);
+        // One lane has a file of 600 s, which is longer than this.
+        assert_eq!(lane_time(&[210, 600, 190, 200], 4), Some(205));
+        assert_eq!(lane_time(&[600, 200], 2), Some(400));
+        // The same work on other numbers of lanes.
+        assert_eq!(lane_time(&[210, 600, 190, 200], 8), Some(102));
+        assert_eq!(lane_time(&[210, 600, 190, 200], 2), Some(410));
+        assert_eq!(lane_time(&[800], 4), Some(200));
+        let longest = u64::from(u32::MAX) * 3;
+        assert_eq!(lane_time(&[u32::MAX; 3], 1), Some(longest));
     }
 
     /// Durations of 0 ms leave only what loading costs.

@@ -251,6 +251,35 @@ defmodule Deadheat.StoreTest do
     assert hash(conn, key(suite, "kinds")) == %{"a" => "async", "b" => "grouped"}
   end
 
+  test "the times of a run's lanes become the suite's when all are there", context do
+    %{conn: conn, suite: suite, run_key: run_key} = context
+    times = fn -> Redix.command!(conn, ["GET", key(suite, "lane_ms")]) end
+    sorted = fn -> times.() |> JSON.decode!() |> Enum.sort() end
+
+    # Of an earlier run with more lanes.
+    for lane <- 1..4, do: assert(:ok = record_time(conn, suite, "#{suite}:run:0", lane, 4, lane))
+    assert sorted.() == [1, 2, 3, 4]
+
+    assert :ok = record_time(conn, suite, run_key, 2, 2, 700)
+    assert_ttl(conn, key(run_key, "lane_ms"), 604_800)
+    # As when the lane is run again.
+    assert :ok = record_time(conn, suite, run_key, 2, 2, 800)
+    assert sorted.() == [1, 2, 3, 4]
+
+    assert :ok = record_time(conn, suite, run_key, 1, 2, 900)
+    assert sorted.() == [800, 900]
+    assert Redix.command!(conn, ["TTL", key(suite, "lane_ms")]) == -1
+  end
+
+  test "tells which lane holds batches", %{conn: conn, run_key: run_key} do
+    Seed.run(conn, run_key, @two_batches)
+    assert Store.holds_batches?(conn, run_key, 2) == {:ok, false}
+    # The claims of lane 2 keep the numbers 0 and 1, which are batches and not lanes.
+    for _ <- 1..2, do: Store.claim(conn, run_key, 2, 2)
+    assert Store.holds_batches?(conn, run_key, 1) == {:ok, false}
+    assert Store.holds_batches?(conn, run_key, 2) == {:ok, true}
+  end
+
   test "updates the failed set of a branch", %{conn: conn, suite: suite} do
     failed = key(suite, "branch:topic:failed")
     assert :ok = Store.update_failed(conn, suite, "topic", failed: ["a", "b"], passed: ["c"])
@@ -327,6 +356,9 @@ defmodule Deadheat.StoreTest do
     assert Store.claim(again, run_key, 1, 2) == {:ok, @batch_1}
     assert Store.claim(again, run_key, 1, 2) == {:ok, :finished}
   end
+
+  defp record_time(conn, suite, run_key, lane, lanes, ms),
+    do: Store.record_lane_time(conn, suite, run_key, lane, lanes, ms)
 
   # Called in the process that sends the commands, also for other tests.
   def report_sent(_event, _numbers, %{commands: commands}, owner) do

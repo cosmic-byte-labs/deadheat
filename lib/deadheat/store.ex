@@ -10,7 +10,7 @@ defmodule Deadheat.Store do
   alias Deadheat.Store.TLS
   alias Deadheat.Store.URL
 
-  @layout "2"
+  @layout "1"
   @run_ttl 604_800
   @branch_ttl 14 * 24 * 60 * 60
 

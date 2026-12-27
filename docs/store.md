@@ -1,4 +1,4 @@
-# Store layout, version 2
+# Store layout, version 1
 
 This is the contract between the two halves of Deadheat:
 
@@ -7,11 +7,6 @@ This is the contract between the two halves of Deadheat:
 
 They share nothing but the data described here. Change this file and the
 layout version together.
-
-Version 2 added pieces of split files to the shares. A lane or check of version 1
-would ignore them, and the run would pass without their tests. So each side refuses
-a run of the other version, and start, the lanes and check must be updated together.
-The history keys of version 1 are still valid.
 
 ## Proof-of-concept scope
 
@@ -73,7 +68,7 @@ and one duration, the sum over all sets of parameters.
 
 | Key | Type | Content | Written by |
 | --- | --- | --- | --- |
-| `R:meta` | Hash | `layout` = `2`, `suite`, `branch`, `lanes`, `batches` (count), `files` (count), `files_sha256`, `split_ms`, `created` (Unix seconds) | start |
+| `R:meta` | Hash | `layout` = `1`, `suite`, `branch`, `lanes`, `batches` (count), `files` (count), `files_sha256`, `split_ms`, `created` (Unix seconds) | start |
 | `R:plan` | List | One JSON batch per element, in claim order. Index 0 is claimed first | start |
 | `R:shares` | Hash | lane → JSON share. One field per lane, also when the share is empty | start |
 | `R:next` | String | Index of the next batch to hand out. Starts at `0` | start, claim |

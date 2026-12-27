@@ -12,7 +12,7 @@ use crate::error::{Error, is_outage, tls_failure};
 use crate::planner::{File, Kind, Plan, SPLIT_MS};
 use crate::url;
 
-pub const LAYOUT: &str = "2";
+pub const LAYOUT: &str = "1";
 
 /// How long to wait for a connection that is ready to use.
 const CONNECT_LIMIT: Duration = Duration::from_secs(5);

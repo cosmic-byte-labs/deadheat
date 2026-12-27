@@ -54,8 +54,8 @@ defmodule Deadheat.StoreTest do
   end
 
   test "refuses another layout", %{conn: conn, run_key: run_key} do
-    Seed.run(conn, run_key, [layout: "1"] ++ @two_batches)
-    assert {:error, {:unsupported_layout, "1"} = reason} = Store.fetch_meta(conn, run_key)
+    Seed.run(conn, run_key, [layout: "2"] ++ @two_batches)
+    assert {:error, {:unsupported_layout, "2"} = reason} = Store.fetch_meta(conn, run_key)
     assert Store.format_error(reason) =~ "update deadheat"
   end
 

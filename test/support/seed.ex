@@ -42,7 +42,7 @@ defmodule Deadheat.Test.Seed do
     [suite, _, _] = String.split(run_key, ":")
 
     meta = %{
-      "layout" => Keyword.get(opts, :layout, "2"),
+      "layout" => Keyword.get(opts, :layout, "1"),
       "suite" => suite,
       "branch" => Keyword.get(opts, :branch, "main"),
       "lanes" => length(shares),

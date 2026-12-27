@@ -309,7 +309,7 @@ fn start_writes_the_plan_as_the_contract_says() {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     assert!(now.as_secs() - created < 60);
     let expected = [
-        ("layout", "2"),
+        ("layout", "1"),
         ("split_ms", "30000"),
         ("suite", &project.suite),
         ("branch", "feature/x"),
@@ -448,11 +448,11 @@ fn a_different_job_with_the_same_run_key_is_an_error() {
 
     let _: () = store
         .connection
-        .hset(store.run_key("meta"), "layout", "1")
+        .hset(store.run_key("meta"), "layout", "2")
         .unwrap();
     let output = project.start(&store.url, &["test/a_test.exs"]);
     assert_eq!(output.status.code(), Some(1));
-    assert!(stderr(&output).contains("layout: 1 there, 2 here"));
+    assert!(stderr(&output).contains("layout: 2 there, 1 here"));
 }
 
 #[test]

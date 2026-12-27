@@ -175,7 +175,7 @@ mod tests {
         let batch =
             |file| format!(r#"{{"files":["{file}"],"predicted_ms":1,"failed_first":false}}"#);
         Run {
-            meta: map(&[("layout", "2"), ("batches", "2"), ("lanes", "2")]),
+            meta: map(&[("layout", "1"), ("batches", "2"), ("lanes", "2")]),
             plan: vec![batch("test/a_test.exs"), batch("test/b_test.exs")],
             shares: map(&[
                 ("1", r#"{"files":["test/c_test.exs"],"predicted_ms":1}"#),
@@ -312,8 +312,8 @@ not come back for those."
         assert!(failure(&run).contains("should have 2 fixed shares, but the store holds 1"));
 
         let mut run = complete();
-        run.meta.insert("layout".into(), "1".into());
-        assert!(failure(&run).contains("store layout \"1\""));
+        run.meta.insert("layout".into(), "2".into());
+        assert!(failure(&run).contains("store layout \"2\""));
     }
 
     #[test]

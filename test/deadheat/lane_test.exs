@@ -33,7 +33,7 @@ defmodule Deadheat.LaneTest do
   end
 
   test "the layout is another one", %{config: config, conn: conn} do
-    Seed.run(conn, config.run_key, layout: "1", batches: [["a"]], shares: [[]])
+    Seed.run(conn, config.run_key, layout: "2", batches: [["a"]], shares: [[]])
     assert {:error, message} = Lane.run_pull(config, ["a"])
     assert message =~ "update deadheat"
   end

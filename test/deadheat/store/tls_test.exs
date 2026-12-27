@@ -43,7 +43,7 @@ defmodule Deadheat.Store.TLSTest do
 
       port = FakeStore.start([{tls, [login, @pong, @ok]}])
 
-      assert {:ok, store} = Store.connect("rediss://someone:secret@localhost:#{port}")
+      assert {:ok, store} = FakeStore.connect("rediss://someone:secret@localhost:#{port}")
       assert :ok = Store.record_kinds(store, "s", [{"a", :async}])
       assert_received {:name, ~c"localhost"}
       assert_received {:login, login}
@@ -58,7 +58,7 @@ defmodule Deadheat.Store.TLSTest do
     @tag skip: @no_ipv6
     test "checks the name, not the address, when it falls back to IPv6", %{right: right} do
       port = FakeStore.start([{right, [@ok, @pong, @ok]}], @ipv6)
-      assert {:ok, store} = Store.connect("rediss://:secret@localhost:#{port}")
+      assert {:ok, store} = FakeStore.connect("rediss://:secret@localhost:#{port}")
       assert :ok = Store.record_kinds(store, "s", [{"a", :async}])
     end
 
@@ -76,7 +76,7 @@ defmodule Deadheat.Store.TLSTest do
 
       log =
         capture_log(fn ->
-          {:ok, store} = Store.connect("rediss://someone:secret@localhost:#{port}")
+          {:ok, store} = FakeStore.connect("rediss://someone:secret@localhost:#{port}")
           assert {:error, :run_not_found} = Store.fetch_meta(store, "s:1:1")
         end)
 
@@ -123,7 +123,7 @@ defmodule Deadheat.Store.TLSTest do
       port = TLS.forward(@ipv6, TLS.port())
 
       for host <- ["localhost", "[::1]"] do
-        assert {:ok, store} = Store.connect("rediss://#{host}:#{port}")
+        assert {:ok, store} = FakeStore.connect("rediss://#{host}:#{port}")
         assert {:error, :run_not_found} = Store.fetch_meta(store, "none:none:1")
       end
     end

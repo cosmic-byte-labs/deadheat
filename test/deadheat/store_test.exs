@@ -256,7 +256,7 @@ defmodule Deadheat.StoreTest do
         [pass, pass, pass]
       ])
 
-    {:ok, store} = Store.connect(URI.to_string(%{url | host: "127.0.0.1", port: port}))
+    {:ok, store} = FakeStore.connect(URI.to_string(%{url | host: "127.0.0.1", port: port}))
     assert Store.claim(store, run_key, 1, 2) == {:ok, @batch_0}
     # The last batch, so its claim is sent again when none is left.
     assert Store.claim(store, run_key, 1, 2) == {:ok, @batch_1}

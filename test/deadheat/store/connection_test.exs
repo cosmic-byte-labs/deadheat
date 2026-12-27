@@ -33,7 +33,7 @@ defmodule Deadheat.Store.ConnectionTest do
     @tag skip: @no_ipv6
     test "finds a store that listens on IPv6 only at #{host}" do
       port = FakeStore.start([[@ok, @pong, @ok]], @ipv6)
-      assert {:ok, store} = Store.connect("redis://someone:secret@#{unquote(host)}:#{port}")
+      assert {:ok, store} = FakeStore.connect("redis://someone:secret@#{unquote(host)}:#{port}")
       assert :ok = Store.record_kinds(store, "s", [{"a", :async}])
     end
   end
@@ -60,7 +60,7 @@ defmodule Deadheat.Store.ConnectionTest do
 
   test "sends the user name and password of the URL" do
     port = FakeStore.start([[@ok, @pong, @ok]])
-    assert {:ok, store} = Store.connect("redis://someone:secret@127.0.0.1:#{port}")
+    assert {:ok, store} = FakeStore.connect("redis://someone:secret@127.0.0.1:#{port}")
     assert :ok = Store.record_kinds(store, "s", [{"a", :async}])
   end
 
@@ -83,7 +83,7 @@ defmodule Deadheat.Store.ConnectionTest do
 
     log =
       capture_log(fn ->
-        {:ok, store} = Store.connect("redis://someone:secret@127.0.0.1:#{port}")
+        {:ok, store} = FakeStore.connect("redis://someone:secret@127.0.0.1:#{port}")
         assert {:error, _} = Store.fetch_meta(store, "s:1:1")
       end)
 
@@ -95,7 +95,7 @@ defmodule Deadheat.Store.ConnectionTest do
 
     log =
       capture_log(fn ->
-        {:ok, store} = Store.connect("redis://someone:secret@127.0.0.1:#{port}")
+        {:ok, store} = FakeStore.connect("redis://someone:secret@127.0.0.1:#{port}")
         assert {:error, _} = Store.fetch_meta(store, "s:1:1")
       end)
 
@@ -118,7 +118,9 @@ defmodule Deadheat.Store.ConnectionTest do
 
   test "crash reports of other Redix connections are still logged" do
     port = FakeStore.start([[@ok, @pong], [@refused]])
-    {:ok, _store} = Store.connect("redis://someone:secret@127.0.0.1:#{port}")
+    {:ok, store} = Store.connect("redis://someone:secret@127.0.0.1:#{port}")
+    # Or it connects again and gets the refusal.
+    Process.exit(store, :kill)
 
     log =
       capture_log(fn ->
@@ -126,7 +128,8 @@ defmodule Deadheat.Store.ConnectionTest do
           Task.async(fn ->
             Process.flag(:trap_exit, true)
             {:ok, conn} = Redix.start_link(port: port, password: "x")
-            assert_receive {:EXIT, ^conn, _}
+            # The default of 100 ms is too short on a busy machine.
+            assert_receive {:EXIT, ^conn, _}, 4_000
           end)
 
         Task.await(task)

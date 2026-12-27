@@ -9,6 +9,8 @@ defmodule Deadheat.Test.TLS do
 
   import ExUnit.Callbacks, only: [on_exit: 1, start_supervised!: 2]
 
+  alias Deadheat.Test.FakeStore
+
   # The curve is secp256r1.
   @key [key: {:namedCurve, {1, 2, 840, 10_045, 3, 1, 7}}, digest: :sha256]
 
@@ -52,8 +54,7 @@ defmodule Deadheat.Test.TLS do
 
   @doc "Another address for a server at 127.0.0.1. Returns its port."
   def forward(ip, port) do
-    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: ip])
-    {:ok, new_port} = :inet.port(listener)
+    {listener, new_port} = FakeStore.listen(ip)
     start_supervised!({Task, fn -> accept(listener, port) end}, id: listener)
     new_port
   end

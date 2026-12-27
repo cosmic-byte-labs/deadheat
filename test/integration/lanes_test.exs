@@ -553,14 +553,37 @@ defmodule Deadheat.LanesTest do
     System.cmd("mix", args, cd: project, env: Map.to_list(env), stderr_to_stdout: true)
   end
 
-  # A project like the fixture, but without test files.
+  # A project like the fixture, but without test files. Its lanes start together:
+  # they share a build directory, whose lock lets them through one by one. On a busy
+  # machine that takes seconds, in which the first lanes claim what the last one is
+  # expected to claim. So each waits in the test helper, past the lock, for the others.
   defp napping_project(tmp_dir) do
     project = Path.join(tmp_dir, "naps")
     File.mkdir_p!(Path.join(project, "test"))
     mix_exs = File.read!(Path.join(@project, "mix.exs"))
     root = Path.expand("../..", __DIR__)
     File.write!(Path.join(project, "mix.exs"), String.replace(mix_exs, "../../..", root))
-    File.write!(Path.join(project, "test/test_helper.exs"), "ExUnit.start()\n")
+
+    File.write!(Path.join(project, "test/test_helper.exs"), """
+    lanes = String.to_integer(System.fetch_env!("DEADHEAT_LANES"))
+    # Before run_lanes/5 gives up, so that no lane waits on when another has failed.
+    deadline = System.monotonic_time(:second) + 100
+    File.touch!("ready_" <> System.fetch_env!("DEADHEAT_LANE"))
+
+    wait = fn wait ->
+      ready = length(Path.wildcard("ready_*"))
+      if System.monotonic_time(:second) > deadline, do: raise("only \#{ready} lanes started")
+
+      if ready < lanes do
+        Process.sleep(10)
+        wait.(wait)
+      end
+    end
+
+    wait.(wait)
+    ExUnit.start()
+    """)
+
     project
   end
 

@@ -1,4 +1,5 @@
 ExUnit.start()
+if System.get_env("SUITE_MAX_FAILURES") == "1", do: ExUnit.configure(max_failures: 1)
 
 # The last one registered runs first.
 ExUnit.after_suite(fn %{total: total, failures: failures} ->

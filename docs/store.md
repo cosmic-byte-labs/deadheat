@@ -43,7 +43,7 @@ All durations are whole milliseconds, stored as decimal strings.
 | `S:branch:<branch>:durations` | Hash | path → ms. Written by runs on any other branch | 14 days, reset on each write |
 | `S:branch:<branch>:failed` | Set | paths that failed when this branch last ran them whole | 14 days, reset on each write |
 | `S:tests:<path>` | Hash | test → ms, for a long sync file. Written by runs on the trusted branch | None |
-| `S:lane_ms` | String | JSON array with the time of each lane of one run, in ms and in no order: `[41000,43500]`. Written by every run in which all lanes passed | None |
+| `S:lane_ms` | String | JSON array with the time of each lane of one run, in ms and in no order: `[41000,43500]`. Written by every run in which all lanes ran all their work to the end, also with failed tests | None |
 | `S:branch:<branch>:tests:<path>` | Hash | test → ms, for a long sync file. Written by runs on any other branch | 14 days, reset on each write |
 
 A lane on the trusted branch writes `S:durations` and `S:tests:<path>` (see
@@ -218,6 +218,12 @@ Running a heavier lane again does not: its limit is the same as before. A batch
 that a dead lane had already claimed stays lost, as leases are not built, and
 takes a new run.
 
+Lanes are expected to have the same number of cores. The planner deals sync files and
+async groups equally over the lanes, and the limit takes `max_cases` to be the same on
+all of them. With lanes of different sizes everything still runs and is checked, but
+the lanes end further apart, and a bigger lane loses more to its share of sync work.
+Pulling evens out lanes of the same size that are merely slower or faster.
+
 What the rule does not see: lanes of different speed or `max_cases`, async
 groups that run at the same time (the share is then lighter than predicted),
 `setup_all` and new tests of split files (the share is then heavier),
@@ -359,13 +365,19 @@ later run does not have, and its length is the number of lanes of its run.
 
 A lane records no time when that would say too little:
 
-- when it did not get to the end of its tests or one of them failed. A `setup_all`
-  that fails, for one, takes all tests of its module along;
+- when it did not get to the end of its tests, because it died or because a test
+  module never finished;
 - when it had claimed batches of this run before it started, as `R:holders` tells.
   It is then run again, and does not get those batches a second time. A lane that is
   run again and had claimed none does all its work again, and records it.
 
 A run with such a lane leaves `S:lane_ms` as it was.
+
+Failed tests do not keep a lane from recording its time, or a suite with one unreliable
+test would never have any. They do not end the suite early: a lane sets ExUnit's
+`max_failures` to `infinity`, whatever the project says. A `setup_all` that fails does
+take the tests of its module along, so the time of that lane is too short. The median
+hides one such lane, and the next run replaces the times.
 
 The times are the suite's, whatever the branch. They follow from the size of the suite
 and the machines, which branches share, and are replaced whole by the next run. A wrong

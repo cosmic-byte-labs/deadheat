@@ -410,15 +410,22 @@ defmodule Deadheat.LanesTest do
       assert hash(conn, durations) == %{file => whole}
     end
 
-    test "only a lane that ran all its work and passed records its time", context do
+    test "a lane that ran all its work records its time, also with failed tests", context do
       %{conn: conn, suite: suite, run_key: run_key} = context
       files = [@plain_b, @failing, @sync]
       seed = &Seed.run(conn, &1, batches: [[@plain_b]], shares: [[@sync, @failing]])
       env = %{"DEADHEAT_BRANCH" => "main"}
 
       seed.(run_key)
-      assert [{_, 2}] = run_lanes(context, 1, Map.put(env, "SUITE_FAIL", "1"), files)
+      # The project's own limit would end the suite before the sync module.
+      fail = Map.merge(env, %{"SUITE_FAIL" => "1", "SUITE_MAX_FAILURES" => "1"})
+      assert [{_, 2}] = run_lanes(context, 1, fail, files)
+      assert Enum.sort(runs(context)) == ~w[Suite.FailingTest Suite.PlainBTest Suite.SyncTest]
+      assert [ms] = lane_times(conn, suite)
+      assert ms in 1..20_000
+
       # Run again it passes, but without the batch that it held.
+      Redix.command!(conn, ["DEL", key(suite, "lane_ms")])
       assert [{_, 0}] = run_lanes(context, 1, env, files)
       assert hash(conn, key(run_key, "done")) == %{"b0" => "passed", "s1" => "passed"}
       assert lane_times(conn, suite) == nil
@@ -562,6 +569,7 @@ defmodule Deadheat.LanesTest do
                    "finished: batch 0"
 
         assert hash(conn, key(run_key, "done")) == %{"b1" => "passed", "s1" => "failed"}
+        assert hash(conn, key(run_key, "lane_ms")) == %{}
       end
     end
 

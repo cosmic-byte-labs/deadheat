@@ -30,6 +30,13 @@ Status: early. The ExUnit adapter and a local file counter come first.
    others' stops claiming early and leaves them enough work to end when it does.
    It does not come back for the batches it left. If the other lanes never get to
    them, the completeness check fails the run and names them.
+
+   Lanes are expected to have the same number of cores. Sync files and async groups
+   are dealt equally over the lanes, and a lane that stops early assumes that the
+   others run as many files at a time as it does. With lanes of different sizes
+   everything still runs and is checked, but the lanes end further apart, and a
+   bigger lane loses more to its share of sync work. Lanes of the same size that are
+   merely slower or faster are no problem: pulling evens that out.
 6. **A sync file longer than a lane is split by test.** The lanes record how long
    they ran, and how long each test of a sync file of more than 30 seconds took. When
    the tests of a file take longer together than the lanes took last time, the next
@@ -82,9 +89,11 @@ other lanes run, not even as excluded.
 
 So Deadheat splits a file only when that can make the run shorter: when the file is
 longer than the lanes took. There is no time to set. The decision is one run behind: it
-uses the median over the lanes of the last run in which every lane passed, scaled when
-the number of lanes has changed. Until there is such a run nothing is split. `deadheat
-start` prints the time it used and how many files it split.
+uses the median over the lanes of the last run in which every lane ran all its work to
+the end, scaled when the number of lanes has changed. Failed tests do not matter, but a
+lane that broke off or that was run again after it had claimed batches does. Until
+there is such a run nothing is split. `deadheat start` prints the time it used and how
+many files it split.
 
 Turn splitting off, with `deadheat start --split-tests off` or
 `DEADHEAT_SPLIT_TESTS=off`, when tests of one file depend on each other or when a

@@ -57,6 +57,7 @@ fn plan_run(
         settings.lanes,
         planner::default_divisor(settings.lanes),
         planner::DEFAULT_FLOOR_MS,
+        settings.split_ms,
     );
     let run = NewRun {
         run_key: &settings.run_key,
@@ -65,6 +66,8 @@ fn plan_run(
         lanes: settings.lanes,
         files: history.files.len(),
         files_sha256: &files_sha256,
+        // With splitting off the lanes still record tests, for when it is on again.
+        split_ms: settings.split_ms.unwrap_or(planner::DEFAULT_SPLIT_MS),
     };
     match store.write_plan(&run, &plan)? {
         Written::New => Ok(summary(settings, &history.files, &plan)),
@@ -124,7 +127,9 @@ fn summary(settings: &Start, files: &[planner::File], plan: &Plan) -> String {
     let pieces = plan.shares.iter().flat_map(|share| &share.pieces);
     let split = pieces.filter(|piece| piece.owner).count();
     let fixed = whole + split;
-    let split = if split > 0 {
+    let split = if settings.split_ms.is_none() {
+        " (splitting by test is off)".to_string()
+    } else if split > 0 {
         format!(" ({split} split by test)")
     } else {
         String::new()

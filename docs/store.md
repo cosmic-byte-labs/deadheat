@@ -82,8 +82,14 @@ batch. `predicted_ms` is the sum of the weights of the files and pieces (see "Th
 planner"), so it includes 100 ms for loading each of them. The lanes work out
 from it when to stop claiming (see "Level lanes").
 
-`split_ms` is 30000, a constant of the planner. The lanes read it from the run, so
-that they agree with the planner on which files are long.
+`split_ms` is the setting `--split-over` in milliseconds, by default 30000. The lanes
+read it from the run, so that they agree with the planner on which files are long. With
+splitting off it is 30000 too: the lanes still record the tests of long files, so that
+the next run with splitting on can use them.
+
+The tests of a file are known only once a run has found it long. So after the setting is
+lowered, or turned on at less than 30 seconds, it takes one run to record the files that
+are now long, and the run after that splits them.
 
 ### Pieces
 
@@ -114,6 +120,11 @@ Splitting a file has a price:
 - Tests that depend on other tests of their file can break, as those may run on
   another lane.
 
+Where one of these matters, raise the time or turn splitting off: `deadheat start
+--split-over off`, or `DEADHEAT_SPLIT_OVER=off`. The setting holds for all files of the
+run. With `off` the plan has no pieces, and as the lanes follow the plan, they need no
+setting of their own.
+
 ### Start
 
 `deadheat start` writes `R:meta`, `R:plan`, `R:shares` and `R:next` in one
@@ -124,7 +135,8 @@ all six run keys, so nothing left under the run key survives.
 bytewise and each followed by a newline. If `R:meta` already exists, start
 writes nothing. When the existing `layout`, `suite`, `branch`, `lanes` and
 `files_sha256` equal its own, it reports the existing run as mode `pull`:
-starting twice with one run key is harmless. When any differs, two
+starting twice with one run key is harmless. `--split-over` is not compared: the plan
+that was written first stands. When any differs, two
 different jobs are using one run key, and start fails and says to give each
 its own suite name.
 
@@ -168,15 +180,15 @@ would read as a finished run.
 
 Before its first claim a lane reads `R:meta`. A missing key means the run
 has expired or never started: the lane fails and says so. A `layout` other
-than `2` also fails the lane, with a message to update.
+than `1` also fails the lane, with a message to update.
 
 ### Level lanes
 
 Fixed shares cannot be pulled, and one long file can make a share much heavier than
 the others: a sync file whose tests have not been timed yet, a sync file with one long
-test or a grouped file. The lane that has it takes less from the queue
-instead. Before its first claim each lane reads all of `R:shares` and the
-`predicted_ms` of all batches and works out a limit:
+test, a grouped file or, with splitting off, any long sync file. The lane that
+has it takes less from the queue instead. Before its first claim each lane reads all of
+`R:shares` and the `predicted_ms` of all batches and works out a limit:
 
 - `behind` = the sum, over all lanes, of `max(0, own share - that lane's share)`;
 - `limit` = the first batch index from which the rest of the plan is predicted
@@ -312,6 +324,15 @@ The file's own duration stays as its last whole run left it, and the planner use
 sum of the tests instead. Its place in the failed set stays too, which matters only
 for files that are pulled.
 
+What is recorded about tests has two limits:
+
+- A test that is deleted on a branch stays in that branch's plans, ignored but still
+  weighed, until the file passes without it on the trusted branch. A branch removes
+  tests only from its own hash, and the planner adds those of the suite's hash.
+- When a file stops being sync, its tests hashes stay in the store unused: that of a
+  branch until it expires, that of the suite for good. Lanes delete them only for sync
+  files, and the planner reads them only for those.
+
 A file's duration is the time from `module_started` to `module_finished`,
 summed over the modules it defined. A file has failed when one of its
 modules has failed or one of its tests is failed or invalid.
@@ -362,7 +383,8 @@ Runs in `deadheat start`.
    files and these tests by weight, largest first, ties by path hash and then by
    the name of the test. Give each to the lane whose share is lightest so far,
    ties to the lower lane number. The first test of a file that a lane gets adds
-   100 ms for loading the file.
+   100 ms for loading the file. With `--split-over off` no file is replaced: a long
+   one is given whole, with the weight from step 1.
 
    The tests of a file that one lane has are its piece. The lowest lane with a
    piece is the owner. When one lane has all tests of a file, it gets the whole
@@ -428,6 +450,7 @@ deadheat check
 | Run ID | `--run-id` | `DEADHEAT_RUN_ID`, then `GITHUB_RUN_ID` | required |
 | Attempt | `--attempt` | `DEADHEAT_ATTEMPT`, then `GITHUB_RUN_ATTEMPT` | `1` |
 | Lanes | `--lanes` | `DEADHEAT_LANES` | required |
+| Split sync files whose tests take longer than | `--split-over SECONDS`, or `off` | `DEADHEAT_SPLIT_OVER` | `30` |
 | File list | `--files-from FILE` (`-` for standard input, one path per line) | | the patterns, default `test/**/*_test.exs` |
 | Run key (check) | `--run-key` | `DEADHEAT_RUN_KEY` | required in pull mode |
 | Mode (check) | `--mode` | `DEADHEAT_MODE` | required |

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use redis::Commands;
 
 use crate::error::{Error, is_outage, tls_failure};
-use crate::planner::{File, Kind, Plan, SPLIT_MS};
+use crate::planner::{File, Kind, Plan};
 use crate::url;
 
 pub const LAYOUT: &str = "1";
@@ -39,6 +39,8 @@ pub struct NewRun<'a> {
     pub lanes: NonZeroU16,
     pub files: usize,
     pub files_sha256: &'a str,
+    /// The lanes record the tests of sync files that take longer than this.
+    pub split_ms: u64,
 }
 
 impl NewRun<'_> {
@@ -237,7 +239,7 @@ impl Store {
         meta.extend([
             ("batches", batches.len().to_string()),
             ("files", run.files.to_string()),
-            ("split_ms", SPLIT_MS.to_string()),
+            ("split_ms", run.split_ms.to_string()),
             ("created", created.to_string()),
         ]);
 

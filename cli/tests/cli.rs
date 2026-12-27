@@ -394,6 +394,52 @@ fn start_splits_a_long_sync_file_by_the_history_of_its_tests() {
 }
 
 #[test]
+fn start_splits_sync_files_over_the_given_time_or_not_at_all() {
+    // The time, the pieces, the note in the summary and what the lanes read.
+    for (over, split, note, split_ms) in [
+        ("34", true, " (1 split by test)", "34000"),
+        ("35", false, "", "35000"),
+        ("off", false, " (splitting by test is off)", "30000"),
+    ] {
+        let files = ["test/long_test.exs", "test/other_test.exs"];
+        let project = Project::new("over", &files);
+        let Some(mut store) = TestStore::open(&project) else {
+            return;
+        };
+        // The duration of the long file is from before it was split.
+        let durations = [(files[0], 1000), (files[1], 2000)];
+        let tests = [("M test a", 20_000), ("M test b", 15_000)];
+        let _: () = redis::pipe()
+            .hset_multiple(store.suite_key("kinds"), &files.map(|file| (file, "sync")))
+            .hset_multiple(store.suite_key("durations"), &durations)
+            .hset_multiple(store.suite_key("tests:test/long_test.exs"), &tests)
+            .query(&mut store.connection)
+            .unwrap();
+
+        let output = project.start(&store.url, &["--split-over", over]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let report = stderr(&output);
+        let expected = format!("2, of which 2 in fixed shares{note} and 0 without");
+        assert!(report.contains(&expected), "{report}");
+        assert_eq!(store.hash(&store.run_key("meta"))["split_ms"], split_ms);
+
+        let shares = store.hash(&store.run_key("shares"));
+        if split {
+            assert!(shares.values().all(|share| share.contains("pieces")));
+            continue;
+        }
+        assert_eq!(
+            shares["1"],
+            r#"{"files":["test/long_test.exs"],"predicted_ms":35100}"#
+        );
+        assert_eq!(
+            shares["2"],
+            r#"{"files":["test/other_test.exs"],"predicted_ms":2100}"#
+        );
+    }
+}
+
+#[test]
 fn an_identical_second_start_changes_nothing() {
     let project = Project::new("twice", &["test/a_test.exs"]);
     let Some(mut store) = TestStore::open(&project) else {

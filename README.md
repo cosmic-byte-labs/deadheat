@@ -34,7 +34,8 @@ Status: early. The ExUnit adapter and a local file counter come first.
    than 30 seconds together, the lanes record how long each one took. The next run
    deals them out over the fixed shares like files. Every lane with some of them
    compiles the file and runs only its own. One lane also runs the tests that are new
-   since then, so none is left out or run twice.
+   since then, so none is left out or run twice. `deadheat start --split-over` sets
+   another time than 30 seconds, or turns splitting `off`.
 
 For a 10-lane suite of about 11,000 files with even fixed shares this is roughly
 80 claims per run.
@@ -77,6 +78,19 @@ has a test of its module, and that time is not in the plan. And tests that rely 
 another test of their file having run before them can fail, as that one may run on
 another lane. Files of async groups are not split. A lane does not show the tests that
 other lanes run, not even as excluded.
+
+So turn splitting off, with `deadheat start --split-over off` or
+`DEADHEAT_SPLIT_OVER=off`, when tests of one file depend on each other or when a
+long file has a costly `setup_all`. A number of seconds in place of `off` splits only
+files whose tests together take longer than that. The setting holds for all files of
+the run. The lanes need none: they run what the plan gives them. With splitting off
+they still record the tests of files over 30 seconds, so that it works in the next run
+that has it on.
+
+The recorded tests have two limits. A test that is deleted on a branch stays in the
+plans of that branch, ignored but still weighed, until the file passes without it on the
+trusted branch. And when a file stops being sync, what was recorded about its tests stays
+in the store unused.
 
 A lane runs one ExUnit suite: the batches it claims, then its fixed share. So its
 log has one summary, and a formatter that writes a report file covers the whole

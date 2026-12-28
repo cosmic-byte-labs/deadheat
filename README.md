@@ -101,26 +101,47 @@ about the same time. It earns its keep when a run doesn't go to plan.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/how-it-works-dark.svg">
-  <img src="docs/images/how-it-works.svg" alt="Three steps beside the store. One: deadheat start reads timings from earlier runs and writes the plan. Two: every lane takes the next batch of tests from the plan and reports results. Three: deadheat check reads the plan and the results and fails the build if a test file never ran.">
+  <img src="docs/images/how-it-works.svg" alt="Three steps beside the store, which holds timings from earlier runs, this run's plan and its results. One, plan the run: deadheat start, one job before the lanes, reads timings and writes the plan. Two, run the tests: every lane runs mix deadheat.test, takes batches and reports results. Three, check the run: deadheat check, one job after the lanes, reads the plan and the results.">
 </picture>
 
 *The plan is made once and kept in the store. Lanes only take from it. Nothing
 is pushed to a lane, and no lane talks to another.*
 
-1. **Plan once.** `deadheat start` runs in a job before the lanes, such as the
-   build job. It lists the test files, weighs them with the durations of earlier
-   runs and writes the plan to the store.
-2. **Batches shrink.** Files that can run alongside others are cut into a queue
-   of batches. The first are large and the last are tiny, so the lanes end close
-   together.
-3. **Lanes pull.** Each lane runs one ordinary ExUnit suite. It claims the next
-   batch when every module it has loaded has started and a core is free. A
-   faster lane claims more often.
-4. **Run-alone files are dealt out.** Files with `async: false` and async groups
-   cannot be pulled into a running suite, so every lane gets a share of them up
-   front. A lane with a heavier share stops claiming batches earlier.
-5. **Check.** A last job runs `deadheat check`. The lanes record durations for
-   the next run.
+1. **Plan the run.** `deadheat start` runs once, in a job before the lanes, such
+   as the build job. It lists the test files, weighs them with the durations of
+   earlier runs and writes the plan to the store.
+2. **Run the tests.** Every lane runs `mix deadheat.test`: one ordinary ExUnit
+   suite that takes batches of test files from the plan and reports its results.
+3. **Check the run.** A last job runs `deadheat check`, which fails the build if
+   a test file never ran.
+
+### The plan
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/how-it-works-plan-dark.svg">
+  <img src="docs/images/how-it-works-plan.svg" alt="deadheat start sorts your test files two ways. Async tests go into one queue any lane takes from, with what failed last time first and then the longest. Sync tests, the ones marked async: false, are split evenly into one share per lane, which the lane runs after its batches.">
+</picture>
+
+Test files that can run alongside others are cut into one queue of batches. The
+files that failed in the last run on the branch come first. After them the
+batches shrink: the first are large and the last are tiny, so the lanes end
+close together.
+
+Files with `async: false` and async groups cannot be pulled into a running
+suite, so they stay out of the queue. Every lane gets a share of them up front,
+evened out by duration.
+
+### The run
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/how-it-works-run-dark.svg">
+  <img src="docs/images/how-it-works-run.svg" alt="The queue holds eleven numbered batches, largest first. Lane 1 runs batches 1, 4, 7, 8 and 11. Lane 2, on a slow machine, runs only batches 2 and 5. Lane 3 starts late and runs batches 3, 6, 9 and 10. Each lane then runs its own sync tests, and all three finish close together.">
+</picture>
+
+A lane claims the next batch when every module it has loaded has started and a
+core is free. A faster lane claims more often; a slow lane or one that starts
+late claims less. A lane with a heavier share of run-alone files stops claiming
+batches earlier. The lanes record durations for the next run.
 
 A file with `async: false` that takes longer than a whole lane is split by test
 over the lanes, so it cannot become the floor of the run time. The store layout

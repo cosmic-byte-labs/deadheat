@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 424" width="760" height="424" role="img" aria-label="deadheat start sorts your test files two ways. Async tests go into one queue any lane takes from, with what failed last time first and then the longest. Sync tests, the ones marked async: false, are split evenly into one share per lane, which the lane runs after its batches.">
+<title>deadheat start sorts your test files two ways. Async tests go into one queue any lane takes from, with what failed last time first and then the longest. Sync tests, the ones marked async: false, are split evenly into one share per lane, which the lane runs after its batches.</title>
+<style>svg{color:#f0f6fc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif}text{fill:#f0f6fc;font-size:13px}.t{font-weight:600;font-size:14px}.m{fill:#9198a1}.mono{font-family:ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,monospace;font-size:12px}.k{fill:#9198a1;font-weight:600;font-size:11px;letter-spacing:0.08em}.n{fill:#0d1117;font-weight:600;font-size:11px}.a{fill:#b9b8ff}.s{fill:#e0458c}.b{fill:#6b4426}.in{fill:#0d1117;font-weight:600}.ln{stroke:#f0f6fc;stroke-width:1;fill:none}.ax{stroke:#3d444d;stroke-width:1}.box{fill:none;stroke:#f0f6fc;stroke-width:1.2}.store{fill:#151b23;stroke:#f0f6fc;stroke-width:1.2}.head{fill:#f0f6fc}.wt{stroke:#9198a1;stroke-width:1.5;stroke-dasharray:2 3}</style>
+<rect class="box" x="4" y="4" width="210" height="352" rx="8"/>
+<text class="t" x="28" y="38" text-anchor="start">Your test files</text>
+<text class="m" x="28" y="70" text-anchor="start">async</text>
+<rect class="a" x="28" y="82" width="60" height="9" rx="3"/>
+<rect class="a" x="28" y="96" width="110" height="9" rx="3"/>
+<rect class="a" x="28" y="110" width="150" height="9" rx="3"/>
+<rect class="s" x="28" y="124" width="44" height="9" rx="3"/>
+<rect class="a" x="28" y="138" width="20" height="9" rx="3"/>
+<rect class="a" x="28" y="152" width="70" height="9" rx="3"/>
+<rect class="a" x="28" y="166" width="96" height="9" rx="3"/>
+<line class="ax" x1="28" y1="200" x2="190" y2="200"/>
+<text class="m" x="28" y="230" text-anchor="start">sync</text>
+<rect class="b" x="28" y="242" width="46" height="9" rx="3"/>
+<rect class="b" x="28" y="256" width="40" height="9" rx="3"/>
+<rect class="b" x="28" y="270" width="36" height="9" rx="3"/>
+<line class="ln" x1="214" y1="110" x2="346" y2="110"/><polygon class="head" points="354,110 345,105.5 345,114.5"/>
+<line class="ln" x1="214" y1="264" x2="346" y2="264"/><polygon class="head" points="354,264 345,259.5 345,268.5"/>
+<text class="m mono" x="284" y="191" text-anchor="middle">deadheat start</text>
+<rect class="box" x="354" y="4" width="402" height="160" rx="8"/>
+<text class="t" x="378" y="38" text-anchor="start">Async tests: one queue any lane takes from</text>
+<text class="m" x="378" y="60" text-anchor="start">Failed last time first, then the longest.</text>
+<rect class="s" x="378" y="84" width="33" height="28" rx="3"/><rect class="a" x="416" y="84" width="112" height="28" rx="3"/><rect class="a" x="533" y="84" width="82" height="28" rx="3"/><rect class="a" x="620" y="84" width="52" height="28" rx="3"/><rect class="a" x="677" y="84" width="45" height="28" rx="3"/><rect class="a" x="727" y="84" width="15" height="28" rx="3"/>
+<rect class="box" x="354" y="180" width="402" height="176" rx="8"/>
+<text class="t" x="378" y="214" text-anchor="start">Sync tests: split evenly, one share per lane</text>
+<text class="m" x="378" y="236" text-anchor="start">Each lane runs its share after its batches.</text>
+<text class="" x="378" y="272" text-anchor="start">lane 1</text>
+<rect class="b" x="446" y="258" width="46" height="18" rx="3"/>
+<text class="" x="378" y="300" text-anchor="start">lane 2</text>
+<rect class="b" x="446" y="286" width="40" height="18" rx="3"/>
+<text class="" x="378" y="328" text-anchor="start">lane 3</text>
+<rect class="b" x="446" y="314" width="36" height="18" rx="3"/>
+<line class="ax" x1="0" y1="388" x2="760" y2="388"/><text class="k" x="0" y="415" text-anchor="start">KEY</text><rect class="a" x="64" y="402" width="16" height="16" rx="3"/><text class="" x="88" y="415" text-anchor="start">async tests, run in parallel</text><rect class="b" x="283.6" y="402" width="16" height="16" rx="3"/><text class="" x="307.6" y="415" text-anchor="start">sync tests (async: false), run alone</text><rect class="s" x="548.8000000000001" y="402" width="16" height="16" rx="3"/><text class="" x="572.8000000000001" y="415" text-anchor="start">failed last time</text>
+</svg>

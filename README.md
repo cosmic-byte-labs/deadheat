@@ -1,11 +1,10 @@
-<p>
+<h1>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
-    <img src="docs/images/logo.svg" width="72" height="72" alt="Deadheat logo: four lanes that start apart, speed up and reach the finish line together">
+    <img src="docs/images/logo.svg" width="48" height="48" align="absmiddle" alt="Deadheat logo: four lanes that start apart, speed up and reach the finish line together">
   </picture>
-</p>
-
-# Deadheat
+  Deadheat
+</h1>
 
 **Parallel test lanes that finish together.**
 

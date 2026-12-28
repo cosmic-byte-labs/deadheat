@@ -17,14 +17,10 @@ Elixir and ExUnit · one Redis or Valkey · no service to run
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/slow-machine-dark.svg">
-  <img src="docs/images/slow-machine.svg" alt="Example: with one slow machine a fixed split ends after 475 seconds and Deadheat after 367">
+  <img src="docs/images/slow-machine.svg" alt="Example: with one slow machine and one late machine a fixed split ends after 14:15 minutes and Deadheat after 11:45">
 </picture>
 
-*Example: four lanes, one of them on a slower machine. A fixed split hands it a
-quarter of the tests regardless, so three machines sit idle while the run waits
-on the fourth. The machines also come up at different moments, as they do in
-practice. With Deadheat the slow machine runs fewer tests, the others absorb the
-difference, and all four finish close together.*
+*Example: four lanes. One lands on a slower machine and another starts late. A fixed split hands each a quarter of the tests regardless, so the run waits on both while the other machines sit idle. With Deadheat the slow and the late machine run fewer tests, the others absorb the difference, and all four finish close together.*
 
 ## Where it pays off
 
@@ -47,7 +43,7 @@ will land where. Deadheat doesn't need to.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/faster-machine-dark.svg">
-  <img src="docs/images/faster-machine.svg" alt="Example: with one faster machine a fixed split still ends after 342 seconds and Deadheat after 318">
+  <img src="docs/images/faster-machine.svg" alt="Example: with one faster machine a fixed split still ends after 11:42 minutes and Deadheat after 10:41">
 </picture>
 
 *Example: one lane lands on a newer machine with the same core count. Under a
@@ -62,11 +58,10 @@ longer to restore its cache.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/late-lane-dark.svg">
-  <img src="docs/images/late-lane.svg" alt="Example: with one lane starting 60 seconds late a fixed split ends after 405 seconds and Deadheat after 375">
+  <img src="docs/images/late-lane.svg" alt="Example: with one lane starting two minutes late a fixed split ends after 12:02 minutes and Deadheat after 10:46">
 </picture>
 
-*Example: one machine starts a minute late. Under a fixed split, the run ends a
-minute late. With Deadheat the other lanes work through the queue of tests in the meantime, leaving less for the latecomer.*
+*Example: one machine starts two minutes late. Under a fixed split, the run ends almost two minutes late. With Deadheat the other lanes work through the queue of tests in the meantime, leaving less for the latecomer.*
 
 ### When you're fixing a red build
 
@@ -77,7 +72,7 @@ its lane's share.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/failed-first-dark.svg">
-  <img src="docs/images/failed-first.svg" alt="Example: a failing test is reported after 247 seconds in the first run and after 49 seconds in the next">
+  <img src="docs/images/failed-first.svg" alt="Example: a failing test is reported 6:52 minutes into the first run and 0:58 into the next">
 </picture>
 
 *Example: the failing test sits in the middle of the test suite. On the next push its

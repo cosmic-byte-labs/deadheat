@@ -9,8 +9,9 @@
 
 **Parallel test lanes that finish together.**
 
-When CI runs your tests in parallel, the run is only as fast as its slowest machine. Split the test suite up front, and one slow or late runner keeps everyone waiting for test results while the others sit idle. Deadheat doesn't split up front. It plans the test suite once, then lets each machine pull its next batch of tests the moment it has a core free. Slow machines run fewer tests, fast machines run more, and the lanes cross the line together. A
-final check fails the run if any planned test file didn't run.
+A parallel test run is only as fast as its slowest machine. Deadheat lets every
+CI machine pull tests as it goes: slow machines run fewer, fast ones run more,
+and all of them finish together.
 
 Elixir and ExUnit · one Redis or Valkey · no service to run
 

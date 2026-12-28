@@ -17,7 +17,7 @@ Elixir and ExUnit · one Redis or Valkey · no service to run
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/slow-machine-dark.svg">
-  <img src="docs/images/slow-machine.svg" alt="Example: with one slow machine and one late machine a fixed split ends after 14:15 minutes and Deadheat after 11:36">
+  <img src="docs/images/slow-machine.svg" alt="Example: with one slow machine and one late machine a fixed split ends after 14:15 minutes and Deadheat after 11:48">
 </picture>
 
 *Example: four lanes. One lands on a slower machine and another starts late. A fixed split hands each a quarter of the tests regardless, so the run waits on both while the other machines sit idle. With Deadheat the slow and the late machine run fewer tests, the others absorb the difference, and all four finish close together.*
@@ -43,7 +43,7 @@ will land where. Deadheat doesn't need to.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/faster-machine-dark.svg">
-  <img src="docs/images/faster-machine.svg" alt="Example: with one faster machine a fixed split still ends after 11:42 minutes and Deadheat after 10:34">
+  <img src="docs/images/faster-machine.svg" alt="Example: with one faster machine a fixed split still ends after 11:42 minutes and Deadheat after 10:44">
 </picture>
 
 *Example: one lane lands on a newer machine with the same core count. Under a

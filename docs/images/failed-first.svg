@@ -9,11 +9,11 @@
 <line class="ax" x1="724.0" y1="24" x2="724.0" y2="148"/>
 <text class="" x="132" y="53" text-anchor="end">first run</text>
 <rect class="s" x="144" y="40" width="412.4" height="18" rx="3"/>
-<circle class="fr" cx="409.5" cy="49" r="9"/>
+<rect class="fr" x="400.5" y="40" width="18" height="18" rx="2"/>
 <text class="t" x="427.5" y="30" text-anchor="start">fails after 6:52</text>
 <text class="" x="132" y="121" text-anchor="end">next run</text>
 <rect class="s" x="144" y="108" width="412.4" height="18" rx="3"/>
-<circle class="fr" cx="181.4" cy="117" r="9"/>
+<rect class="fr" x="172.4" y="108" width="18" height="18" rx="2"/>
 <text class="t" x="199.4" y="98" text-anchor="start">fails after 0:58</text>
 <line class="ax" x1="144" y1="148" x2="724" y2="148"/>
 <text class="m" x="144.0" y="168" text-anchor="middle">0</text>
@@ -25,5 +25,5 @@
 <line class="ax" x1="0" y1="188" x2="760" y2="188"/>
 <text class="k" x="0" y="215" text-anchor="start">KEY</text>
 <rect class="s" x="64" y="202" width="16" height="16" rx="3"/><text class="" x="88" y="215" text-anchor="start">the test run</text>
-<circle class="fr" cx="206.4" cy="210" r="7"/><text class="" x="222.4" y="215" text-anchor="start">the failing test is reported</text>
+<rect class="f" x="198.4" y="202" width="16" height="16" rx="3"/><text class="" x="222.4" y="215" text-anchor="start">the failing test is reported</text>
 </svg>

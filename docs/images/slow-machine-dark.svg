@@ -3,15 +3,15 @@
 <style>svg{color:#f0f6fc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif}text{fill:#f0f6fc;font-size:12px}.t{font-weight:600;font-size:13px}.m{fill:#9198a1}.a{fill:#b9b8ff}.s{fill:#ff7b66}.b{fill:#566073}.in{fill:#0d1117;font-weight:600}.ta{fill:#b9b8ff;font-weight:600}.ts{fill:#ff7b66;font-weight:600}.ln{stroke:#f0f6fc;stroke-width:1;fill:none}.ax{stroke:#3d444d;stroke-width:1}.end{stroke:#f0f6fc;stroke-width:1.5;stroke-dasharray:4 3}.box{fill:none;stroke:#f0f6fc;stroke-width:1.2}.store{fill:#151b23;stroke:#f0f6fc;stroke-width:1.2}.head{fill:#f0f6fc}</style>
 <text class="t" x="0" y="14">Fixed split, decided before the run</text>
     <text x="112" y="39" text-anchor="end">lane 1</text><rect class="b" x="120.0" y="28" width="342.0" height="14" rx="2"/><text class="m" x="468.0" y="39">342 s</text>
-    <text x="112" y="61" text-anchor="end">lane 2</text><rect class="b" x="120.0" y="50" width="318.0" height="14" rx="2"/><text class="m" x="444.0" y="61">318 s</text>
-    <text x="112" y="83" text-anchor="end">lane 3</text><rect class="b" x="120.0" y="72" width="332.0" height="14" rx="2"/><text class="m" x="458.0" y="83">332 s</text>
-    <text class="ts" x="112" y="105" text-anchor="end">lane 4 (slow)</text><rect class="s" x="120.0" y="94" width="475.0" height="14" rx="2"/><text class="ts" x="601.0" y="105">475 s</text>
+    <text x="112" y="61" text-anchor="end">lane 2</text><rect class="b" x="129.0" y="50" width="309.0" height="14" rx="2"/><text class="m" x="444.0" y="61">318 s</text>
+    <text x="112" y="83" text-anchor="end">lane 3</text><rect class="b" x="124.0" y="72" width="328.0" height="14" rx="2"/><text class="m" x="458.0" y="83">332 s</text>
+    <text class="ts" x="112" y="105" text-anchor="end">lane 4 (slow)</text><rect class="s" x="134.0" y="94" width="461.0" height="14" rx="2"/><text class="ts" x="601.0" y="105">475 s</text>
 
     <text class="t" x="0" y="148">Deadheat, lanes pull as they go</text>
     <text x="112" y="173" text-anchor="end">lane 1</text><rect class="a" x="120.0" y="162" width="367.0" height="14" rx="2"/><text class="in" x="481.0" y="173" text-anchor="end">367 s</text>
-    <text x="112" y="195" text-anchor="end">lane 2</text><rect class="a" x="120.0" y="184" width="356.0" height="14" rx="2"/><text class="in" x="470.0" y="195" text-anchor="end">356 s</text>
-    <text x="112" y="217" text-anchor="end">lane 3</text><rect class="a" x="120.0" y="206" width="359.0" height="14" rx="2"/><text class="in" x="473.0" y="217" text-anchor="end">359 s</text>
-    <text x="112" y="239" text-anchor="end">lane 4 (slow)</text><rect class="a" x="120.0" y="228" width="363.0" height="14" rx="2"/><text class="in" x="477.0" y="239" text-anchor="end">363 s</text>
+    <text x="112" y="195" text-anchor="end">lane 2</text><rect class="a" x="129.0" y="184" width="347.0" height="14" rx="2"/><text class="in" x="470.0" y="195" text-anchor="end">356 s</text>
+    <text x="112" y="217" text-anchor="end">lane 3</text><rect class="a" x="124.0" y="206" width="355.0" height="14" rx="2"/><text class="in" x="473.0" y="217" text-anchor="end">359 s</text>
+    <text x="112" y="239" text-anchor="end">lane 4 (slow)</text><rect class="a" x="134.0" y="228" width="349.0" height="14" rx="2"/><text class="in" x="477.0" y="239" text-anchor="end">363 s</text>
 
     <line class="end" x1="595.0" y1="112" x2="595.0" y2="262"/>
     <line class="end" x1="487.0" y1="246" x2="487.0" y2="262"/>

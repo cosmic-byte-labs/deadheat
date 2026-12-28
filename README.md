@@ -10,8 +10,8 @@
 **Parallel test lanes that finish together.**
 
 A parallel test run is only as fast as its slowest machine. Deadheat lets every
-CI machine pull tests as it goes: slow machines run fewer, fast ones run more,
-and all of them finish together.
+CI machine pull tests as it goes: a slow or late machine runs fewer, a fast one
+runs more, and all of them finish together.
 
 Elixir and ExUnit · one Redis or Valkey · no service to run
 

@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48" role="img" aria-label="Deadheat logo: four lanes that start apart, speed up and reach the finish line together">
+<title>Deadheat logo: four lanes that start apart, speed up and reach the finish line together</title>
+<style>.s1{fill:#55223d}.s2{fill:#8e3f4d}.s3{fill:#cb6952}.s4{fill:#ff9a4a}.fl{fill:#b9b8ff}</style>
+<rect class="s1" x="2.0" y="6" width="4.7" height="6"/>
+    <rect class="s2" x="8.2" y="6" width="4.7" height="6"/>
+    <rect class="s3" x="14.4" y="6" width="4.7" height="6"/>
+    <rect class="s1" x="12.0" y="16" width="2.7" height="6"/>
+    <rect class="s2" x="16.2" y="16" width="2.7" height="6"/>
+    <rect class="s3" x="20.4" y="16" width="2.7" height="6"/>
+    <rect class="s1" x="6.0" y="26" width="3.9" height="6"/>
+    <rect class="s2" x="11.4" y="26" width="3.9" height="6"/>
+    <rect class="s3" x="16.8" y="26" width="3.9" height="6"/>
+    <rect class="s1" x="16.0" y="36" width="1.9" height="6"/>
+    <rect class="s2" x="19.4" y="36" width="1.9" height="6"/>
+    <rect class="s3" x="22.8" y="36" width="1.9" height="6"/>
+    <rect class="s4" x="20.6" y="6" width="12.4" height="6"/>
+    <rect class="s4" x="24.6" y="16" width="8.4" height="6"/>
+    <rect class="s4" x="22.2" y="26" width="10.8" height="6"/>
+    <rect class="s4" x="26.2" y="36" width="6.8" height="6"/>
+    <rect class="fl" x="36" y="6" width="6" height="36" rx="0"/>
+</svg>

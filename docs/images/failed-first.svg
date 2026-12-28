@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 124" width="720" height="124" role="img" aria-label="Example: a failing test is reported after 247 seconds in the first run and after 49 seconds in the next">
+<title>Example: a failing test is reported after 247 seconds in the first run and after 49 seconds in the next</title>
+<style>svg{color:#1f2328;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif}text{fill:#1f2328;font-size:12px}.t{font-weight:600;font-size:13px}.m{fill:#59636e}.a{fill:#2b2a7a}.s{fill:#d5412c}.b{fill:#aeb6c4}.in{fill:#ffffff;font-weight:600}.ta{fill:#2b2a7a;font-weight:600}.ts{fill:#d5412c;font-weight:600}.ln{stroke:#1f2328;stroke-width:1;fill:none}.ax{stroke:#d1d9e0;stroke-width:1}.end{stroke:#1f2328;stroke-width:1.5;stroke-dasharray:4 3}.box{fill:none;stroke:#1f2328;stroke-width:1.2}.store{fill:#f6f8fa;stroke:#1f2328;stroke-width:1.2}.head{fill:#1f2328}</style>
+<text x="112" y="33" text-anchor="end">first run</text>
+    <rect class="b" x="120" y="24" width="346" height="10" rx="2"/>
+    <circle class="s" cx="367" cy="29" r="7"/>
+    <text class="ts" x="380" y="19">fails after 247 s</text>
+    <text x="112" y="71" text-anchor="end">next run</text>
+    <rect class="b" x="120" y="62" width="346" height="10" rx="2"/>
+    <circle class="s" cx="169" cy="67" r="7"/>
+    <text class="ts" x="182" y="57">fails after 49 s</text>
+    <line class="ax" x1="120" y1="94" x2="620" y2="94"/>
+    <g class="m" text-anchor="middle"><text x="120.0" y="112">0</text><text x="220.0" y="112">100</text><text x="320.0" y="112">200</text><text x="420.0" y="112">300</text><text x="520.0" y="112">400</text><text x="620.0" y="112">500 s</text></g>
+</svg>

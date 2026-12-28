@@ -1,127 +1,222 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
+    <img src="docs/images/logo.svg" width="72" height="72" alt="Deadheat logo: four lanes that start apart, speed up and reach the finish line together">
+  </picture>
+</p>
+
 # Deadheat
 
-Parallel CI lanes that finish together, on any hardware.
+**Parallel test lanes that finish together.**
 
-A static test split is fixed before the run, so it cannot know which lane
-lands on a slow machine. Deadheat lets each lane pull work at run time: a slow
-machine claims less often, and all lanes cross the line together.
+When CI runs your tests in parallel, the run is only as fast as its slowest machine. Split the test suite up front, and one slow or late runner keeps everyone waiting for test results while the others sit idle. Deadheat doesn't split up front. It plans the test suite once, then lets each machine pull its next batch of tests the moment it has a core free. Slow machines run fewer tests, fast machines run more, and the lanes cross the line together. A
+final check fails the run if any planned test file didn't run.
 
-Status: early. The ExUnit adapter and a local file counter come first.
+Elixir and ExUnit · one Redis or Valkey · no service to run
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/slow-machine-dark.svg">
+  <img src="docs/images/slow-machine.svg" alt="Example: with one slow machine a fixed split ends after 475 seconds and Deadheat after 367">
+</picture>
+
+*Example: four lanes, one of them on a slower machine. A fixed split hands it a
+quarter of the tests regardless, so three machines sit idle while the run waits
+on the fourth. With Deadheat the slow machine runs fewer tests, the others absorb the
+difference, and all four finish close together.*
+
+## Where it pays off
+
+Splitting the tests up front is a bet that every machine is equally fast and starts on time.
+On shared CI hardware that bet often loses, and a single lagging lane sets the
+pace for the whole run. How much time that costs depends on your test suite and your
+provider. The figures below are illustrations, not benchmarks.
+
+### When one machine is slow
+
+A noisy neighbour, a throttled CPU, a cold disk cache: it only takes one. That
+is the figure above. The slow lane takes on fewer tests, and the run stops waiting for
+it.
+
+### When your provider mixes machine types
+
+Some CI providers hand out whichever machine is free: the same core count, but a
+newer or older CPU, a faster or slower disk. A fixed split can't know which lane
+will land where. Deadheat doesn't need to.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/faster-machine-dark.svg">
+  <img src="docs/images/faster-machine.svg" alt="Example: with one faster machine a fixed split still ends after 342 seconds and Deadheat after 318">
+</picture>
+
+*Example: one lane lands on a newer machine with the same core count. Under a
+fixed split it finishes its quarter of the tests early and the extra speed goes unused. With
+Deadheat it frees its cores sooner, claims more tests, and shortens the whole
+run.*
+
+### When a lane starts late
+
+Runners rarely come up at the same moment. One waits in a queue, another takes
+longer to restore its cache.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/late-lane-dark.svg">
+  <img src="docs/images/late-lane.svg" alt="Example: with one lane starting 60 seconds late a fixed split ends after 405 seconds and Deadheat after 375">
+</picture>
+
+*Example: one machine starts a minute late. Under a fixed split, the run ends a
+minute late. With Deadheat the other lanes work through the queue of tests in the meantime, leaving less for the latecomer.*
+
+### When you're fixing a red build
+
+After a failed run, the next push is usually the fix, and you want to know
+whether it worked now, not after most of the test suite has run. Deadheat moves the test files that failed to the front of the next plan on that branch. This applies to
+files that run alongside others; a file with `async: false` keeps its place in
+its lane's share.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/failed-first-dark.svg">
+  <img src="docs/images/failed-first.svg" alt="Example: a failing test is reported after 247 seconds in the first run and after 49 seconds in the next">
+</picture>
+
+*Example: the failing test sits in the middle of the test suite. On the next push its
+file runs first, so the verdict arrives shortly after the tests start instead of
+minutes in.*
+
+### Also included
+
+- **No timing file to maintain.** Lanes record how long each test file takes and keep
+  them in the store, per branch. A branch with new or slower tests is planned on
+  its own numbers.
+- **Proof that everything ran.** `deadheat check` fails the run, and names the
+  files, if a lane died, a batch was never claimed or a test failed. It covers
+  every file that `deadheat start` planned.
+- **Re-run just the failed job.** A flaky test turned one lane red? Re-run that
+  job. It re-runs only the batches of tests that didn't pass, and the check goes green when
+  it does.
+- **No hard dependency on the store.** If the store is unreachable when the run
+  starts, Deadheat falls back to a fixed split and your tests still decide the
+  result. The check then reports that nothing was verified.
+
+### When you won't see a difference
+
+If your machines are identical, start on time, and your timings are well
+maintained, a fixed split is already close to optimal, and Deadheat will take
+about the same time. It earns its keep when a run doesn't go to plan.
 
 ## How it works
 
-1. **Every lane builds the same batch list.** Each lane has the same inputs:
-   the test files and their recorded durations. The planner sorts the files
-   longest-first and cuts them into batches by time. The cut is deterministic,
-   so no plan is ever distributed.
-2. **Batches shrink.** Each batch targets a fixed share of the work still left,
-   by default `1 / (2 × lanes)`, down to a floor of a few seconds. Early
-   batches are large, the last ones tiny, so lanes finish within seconds of
-   each other. Uneven fixed work (see 5) makes the batches smaller.
-3. **Lanes share one counter.** "Give me the next batch" is an atomic
-   increment keyed by the run. A lane gets back 17, looks up batch 17 in its
-   own list and runs those files. A number past the last batch means the run
-   is done.
-4. **Lanes pull, nothing pushes.** A lane holds the batch it is running and
-   the next one. It claims another as soon as every file of the current batch
-   has started, so it never runs dry.
-5. **A lane with more fixed work pulls less.** Sync files cannot be pulled, so
-   each lane gets a fixed share of them. A lane whose share is heavier than the
-   others' stops claiming early and leaves them enough work to end when it does.
-   It does not come back for the batches it left. If the other lanes never get to
-   them, the completeness check fails the run and names them.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/how-it-works-dark.svg">
+  <img src="docs/images/how-it-works.svg" alt="The start step writes a plan to the store, lanes claim batches from it and write results back, and the check step reads the store">
+</picture>
 
-   Lanes are expected to have the same number of cores. Sync files and async groups
-   are dealt equally over the lanes, and a lane that stops early assumes that the
-   others run as many files at a time as it does. With lanes of different sizes
-   everything still runs and is checked, but the lanes end further apart, and a
-   bigger lane loses more to its share of sync work. Lanes of the same size that are
-   merely slower or faster are no problem: pulling evens that out.
-6. **A sync file longer than a lane is split by test.** The lanes record how long
-   they ran, and how long each test of a sync file of more than 30 seconds took. When
-   the tests of a file take longer together than the lanes took last time, the next
-   run deals them out over the fixed shares like files. Every lane with some of them
-   compiles the file and runs only its own. One lane also runs the tests that are new
-   since then, so none is left out or run twice. A shorter file stays whole: its lane
-   pulls less (see 5) and ends with the others anyway.
+*The plan is made once and kept in the store. Lanes only take from it. Nothing
+is pushed to a lane, and no lane talks to another.*
 
-For a 10-lane suite of about 11,000 files with even fixed shares this is roughly
-80 claims per run.
+1. **Plan once.** `deadheat start` runs in a job before the lanes, such as the
+   build job. It lists the test files, weighs them with the durations of earlier
+   runs and writes the plan to the store.
+2. **Batches shrink.** Files that can run alongside others are cut into a queue
+   of batches. The first are large and the last are tiny, so the lanes end close
+   together.
+3. **Lanes pull.** Each lane runs one ordinary ExUnit suite. It claims the next
+   batch when every module it has loaded has started and a core is free. A
+   faster lane claims more often.
+4. **Run-alone files are dealt out.** Files with `async: false` and async groups
+   cannot be pulled into a running suite, so every lane gets a share of them up
+   front. A lane with a heavier share stops claiming batches earlier.
+5. **Check.** A last job runs `deadheat check`. The lanes record durations for
+   the next run.
 
-## Safeguards
+A file with `async: false` that takes longer than a whole lane is split by test
+over the lanes, so it cannot become the floor of the run time. The store layout
+and every rule are written down in [docs/store.md](docs/store.md). How a lane
+drives ExUnit, and the limits of splitting a file, are in
+[docs/exunit.md](docs/exunit.md).
 
-- **List hash in the run key.** The key is the CI run, the attempt and a hash
-  of the batch list. A lane that built a different list lands on its own
-  counter instead of silently running the wrong files.
-- **Completeness check.** Each batch is marked done. A final step fails the
-  run if any batch was never claimed or never finished, and names it.
-- **Replay.** Claims belong to a lane, not a machine. A lane that is run again, as
-  with GitHub's "Re-run failed jobs", repeats the batches it claimed that did not
-  pass, and its fixed share if that did not pass. What passed does not run again. It
-  then claims what no lane has claimed yet, if anything.
-- **One mode per run.** Whether a run pulls or falls back to a static split is
-  decided once, before the lanes start. A lane that loses the counter mid-run
-  fails loudly.
+## Quick start
 
-## Parts
+You need Elixir 1.20 or later, one Redis 5 or Valkey that the CI jobs can reach,
+and the `deadheat` program. It is a single file with nothing to install beside
+it: download it from the
+[releases page](https://github.com/cosmic-byte-labs/deadheat/releases) in your
+CI job.
 
-| Part | What it does |
-| --- | --- |
-| Planner | Files and timings in, ordered batch list and its hash out |
-| Counter | Atomic claim, done markers and the per-lane claim log |
-| Runner adapter | Feeds claimed batches into a live test process; ExUnit first |
-| CI integration | Run key, credentials and the completeness gate |
+Add the library to the test dependencies:
 
-The counter is a behaviour. The first implementation is a local file, enough
-to prove the runner side. A shared store for real CI lanes follows.
+```elixir
+{:deadheat, "~> 0.1", only: :test}
+```
 
-## ExUnit notes
+Then change the CI workflow in three places:
 
-`mix test` already starts the runner with `ExUnit.async_run/0` and compiles
-test files into the running suite, so async modules can be streamed in. Demand
-is read from the formatter's `module_started` and `module_finished` events.
-Sync modules and async groups only run once loading has finished, so they are
-planned statically at first.
+1. **Before the tests**, for example in the build job, run `deadheat start`
+   once. It makes the plan.
+2. **In each test job**, run `mix deadheat.test` instead of `mix test`.
+3. **After the tests**, run `deadheat check` once. It fails the run if a test
+   file did not run.
 
-Splitting a long sync file has two limits. `setup_all` runs again on every lane that
-has a test of its module, and that time is not in the plan. And tests that rely on
-another test of their file having run before them can fail, as that one may run on
-another lane. Files of async groups are not split. A lane does not show the tests that
-other lanes run, not even as excluded.
+In GitHub Actions that looks like this, with the checkout, setup and build steps
+left out. The run ID, the attempt and the branch are read from GitHub's own
+variables.
 
-So Deadheat splits a file only when that can make the run shorter: when the file is
-longer than the lanes took. There is no time to set. The decision is one run behind: it
-uses the median over the lanes of the last run in which every lane ran all its work to
-the end, scaled when the number of lanes has changed. Failed tests do not matter, but a
-lane that broke off does, also when it is run again after it had claimed batches. Until
-there is such a run nothing is split. `deadheat start` prints the time it used and how
-many files it split.
+```yaml
+env:
+  DEADHEAT_REDIS_URL: ${{ secrets.DEADHEAT_REDIS_URL }}
+  DEADHEAT_LANES: 4
 
-Turn splitting off, with `deadheat start --split-tests off` or
-`DEADHEAT_SPLIT_TESTS=off`, when tests of one file depend on each other or when a
-long file has a costly `setup_all`. The default is `auto`. The setting holds for all
-files of the run. The lanes need none: they run what the plan gives them. With
-splitting off they still record what it needs, so that it works in the next run that
-has it on.
+jobs:
+  build:
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      run_key: ${{ steps.plan.outputs.run_key }}
+    steps:
+      - id: plan
+        run: deadheat start
 
-The recorded tests have two limits. A test that is deleted on a branch stays in the
-plans of that branch, ignored but still weighed, until the file passes without it on the
-trusted branch. And when a file stops being sync, what was recorded about its tests stays
-in the store unused.
+  test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [1, 2, 3, 4]
+    env:
+      MIX_ENV: test
+      DEADHEAT_MODE: ${{ needs.build.outputs.mode }}
+      DEADHEAT_RUN_KEY: ${{ needs.build.outputs.run_key }}
+      DEADHEAT_LANE: ${{ matrix.lane }}
+    steps:
+      - run: mix deadheat.test
 
-A lane runs one ExUnit suite: the batches it claims, then its fixed share. So its
-log has one summary, and a formatter that writes a report file covers the whole
-lane. `ExUnit.after_suite/1` callbacks run when the lane has recorded what its tests
-did. If one raises, the lane fails as under `mix test`, and the completeness check
-reports the lane's fixed share as failed. This holds for callbacks registered in the
-test helper or while a test file loads. One that a test or `setup_all` registers runs
-at the end of the suite, before the lane has recorded its fixed share.
+  check:
+    needs: [build, test]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    env:
+      DEADHEAT_MODE: ${{ needs.build.outputs.mode }}
+      DEADHEAT_RUN_KEY: ${{ needs.build.outputs.run_key }}
+    steps:
+      - run: deadheat check
+```
 
-## Milestones
+The first run has no durations and treats every file alike. From the second run
+on the plan uses what the lanes measured.
 
-1. Planner, file counter and an ExUnit puller, tried locally on a real suite.
-2. A shared counter that separate CI machines can reach.
-3. Wired into a real workflow, measuring the gap between the fastest and the
-   slowest lane.
-4. Timing storage, so no weights file lives in the repository.
-5. Adapters for other test runners.
+## Good to know
+
+- **Lanes should have the same number of cores.** Slower, faster or late
+  machines of that size are evened out by pulling. Lanes with different numbers
+  of cores still run and are checked, but end further apart.
+- **All lanes of a run get the same options.** `--exclude`, `--include`,
+  `--only`, `--max-cases`, `--seed` and `--warnings-as-errors` work as in
+  `mix test`. Other options of `mix test` are not supported.
+- **Splitting a long file by test has a price.** Its `setup_all` runs on every
+  lane that gets some of its tests, and tests that depend on each other can
+  fail. `--split-tests off` turns it off.
+- **An umbrella project is one suite per application.**
+
+## Status
+
+Version 0.1. Deadheat works with Elixir and ExUnit; other test runners may
+follow. The way the plan and the results are kept in the store is written down
+in [docs/store.md](docs/store.md) and has a version number, so a later release
+can change it without mixing up runs.

@@ -20,6 +20,10 @@ defmodule Deadheat.Lane do
   share and ends. ExUnit takes no more files by then, so the lane does not come
   back for the batches it left: the other lanes run them.
 
+  A lane that is run again with the same run key repeats what it had not finished:
+  its fixed share, unless that passed, and the batches it had claimed that did not
+  pass. Then it claims on. What passed is not loaded again.
+
   In static mode the lane loads the files it is given and uses no store.
 
   ## Limits
@@ -91,8 +95,8 @@ defmodule Deadheat.Lane do
 
     * `:compiler_options` - apply to the test files, on top of what `mix test` uses
     * `:warnings_as_errors` - marks a batch or share failed when one of its files
-      gives a warning. As with a failing test, running the lane again would not
-      load the batch, so nothing else would keep the run red.
+      gives a warning. As with a failing test, `deadheat check` then fails, and the
+      lane repeats the batch or share when it is run again.
   """
   @spec run_pull(Config.t(), [Path.t()], keyword()) :: {:ok, result()} | {:error, String.t()}
   def run_pull(%Config{mode: :pull} = config, files, opts \\ []) do
@@ -104,9 +108,9 @@ defmodule Deadheat.Lane do
            :ok <- check_meta(meta, config),
            :ok <- check_files(meta, files),
            {:ok, shares} <- Store.fetch_shares(store, config.run_key, meta.lanes),
-           {:ok, predictions} <- Store.fetch_predictions(store, config.run_key),
-           {:ok, again?} <- Store.holds_batches?(store, config.run_key, config.lane),
-           :ok <- check_plan(meta, predictions) do
+           {:ok, plan} <- Store.fetch_plan(store, config.run_key),
+           :ok <- check_plan(meta, plan),
+           {:ok, state} <- Store.fetch_lane_state(store, config.run_key, config.lane) do
         pieces = Piece.of_lane(shares, config.lane)
         split = %{ms: meta.split_ms, pieces: Map.new(pieces, &{&1.file, &1.tests})}
         {:ok, tracker} = Tracker.start_link(store, config, split)
@@ -124,6 +128,7 @@ defmodule Deadheat.Lane do
         max_cases = Keyword.fetch!(configuration, :max_cases)
         strict? = Keyword.get(opts, :warnings_as_errors, false)
         root = File.cwd!()
+        predictions = Enum.map(plan, & &1.predicted_ms)
         limit = Level.limit(predictions, shares_ms, share.predicted_ms, max_cases)
 
         lane = %{
@@ -139,8 +144,15 @@ defmodule Deadheat.Lane do
           load_unit(tracker, strict?, {:share, config.lane}, loaded)
         end
 
-        load = fn -> load_all(lane, load_share, pieces ++ share.files) end
-        record_time = fn ms -> record_time(store, config, again?, ms) end
+        # The tracker never hears of a share that had passed, so it leaves it alone.
+        {load_share, files} =
+          if state.share_passed?,
+            do: {fn -> {:ok, false} end, []},
+            else: {load_share, pieces ++ share.files}
+
+        replay = Enum.map(state.replay, &{&1, Enum.fetch!(plan, &1)})
+        load = fn -> load_all(lane, load_share, files, replay) end
+        record_time = fn ms -> record_time(store, config, state.again?, ms) end
 
         with {:ok, result} <- run_holding_callbacks(opts, load),
              do: finish(tracker, record_time, result)
@@ -150,8 +162,10 @@ defmodule Deadheat.Lane do
   end
 
   # The share is loaded first, but ExUnit holds its files back until loading ends.
-  defp load_all(lane, load_share, files) do
-    with {:ok, warned?} <- load_share.(), do: pull(lane, count(files, warned?))
+  defp load_all(lane, load_share, files, replay) do
+    with {:ok, warned?} <- load_share.(),
+         {:ok, counts} <- replay(lane, replay, count(files, warned?)),
+         do: pull(lane, counts)
   end
 
   defp load_share(pieces, files, root) do
@@ -194,7 +208,7 @@ defmodule Deadheat.Lane do
   end
 
   # The next start step splits files that take longer than the lanes did. A lane that
-  # is run again does not get its batches again, so its time would say too little.
+  # is run again does only what had not passed, so its time would say too little.
   # Failed tests do not matter: they end no suite early, as `run_suite/2` lifts
   # `:max_failures`. A suite with an unfinished module does not get here.
   defp record_time(_store, _config, true, _ms), do: :ok
@@ -259,20 +273,41 @@ defmodule Deadheat.Lane do
     end
   end
 
+  # Loads the batches that an earlier attempt of this lane claimed and that did not
+  # pass, at the pace at which the lane claims others.
+  defp replay(_lane, [], counts), do: {:ok, counts}
+
+  defp replay(lane, [{index, batch} | rest], counts) do
+    asked = now()
+
+    with :ok <- lane.await_demand.(),
+         active = :erlang.statistics(:total_active_tasks),
+         lane.log.("repeats " <> describe_batch(index, batch), now() - asked, active),
+         {:ok, counts} <- load_batch(lane, index, batch, counts),
+         do: replay(lane, rest, counts)
+  end
+
   defp pull(lane, counts) do
     asked = now()
 
     with :ok <- lane.await_demand.(),
-         {:ok, {:batch, index, %{files: files}}} <- log_claim(lane, now() - asked),
-         {:ok, warned?} <- lane.load.({:batch, index}, files) do
-      pull(lane, %{
-        batches: counts.batches + 1,
-        files: counts.files + length(files),
-        warnings?: counts.warnings? or warned?
-      })
+         {:ok, {:batch, index, batch}} <- log_claim(lane, now() - asked),
+         {:ok, counts} <- load_batch(lane, index, batch, counts) do
+      pull(lane, counts)
     else
       {:ok, :finished} -> {:ok, counts}
       error -> error
+    end
+  end
+
+  defp load_batch(lane, index, %{files: files}, counts) do
+    with {:ok, warned?} <- lane.load.({:batch, index}, files) do
+      {:ok,
+       %{
+         batches: counts.batches + 1,
+         files: counts.files + length(files),
+         warnings?: counts.warnings? or warned?
+       }}
     end
   end
 
@@ -311,12 +346,15 @@ defmodule Deadheat.Lane do
     end
   end
 
-  defp describe_claim({:ok, {:batch, index, %{files: files, predicted_ms: ms}}}, _limited?),
-    do: "claimed batch #{index}, files: #{length(files)}, predicted #{ms} ms"
+  defp describe_claim({:ok, {:batch, index, batch}}, _limited?),
+    do: "claimed " <> describe_batch(index, batch)
 
   defp describe_claim({:ok, :finished}, true), do: "left the rest to the other lanes"
   defp describe_claim({:ok, :finished}, false), do: "no batch left"
   defp describe_claim({:error, _reason}, _limited?), do: "the claim failed"
+
+  defp describe_batch(index, %{files: files, predicted_ms: ms}),
+    do: "batch #{index}, files: #{length(files)}, predicted #{ms} ms"
 
   defp now, do: System.monotonic_time(:millisecond)
 
@@ -336,8 +374,8 @@ defmodule Deadheat.Lane do
       else: {:error, {:other_files, meta.files, length(files)}}
   end
 
-  defp check_plan(%{batches: batches}, predictions) when length(predictions) == batches, do: :ok
-  defp check_plan(_meta, _predictions), do: {:error, :run_lost}
+  defp check_plan(%{batches: batches}, plan) when length(plan) == batches, do: :ok
+  defp check_plan(_meta, _plan), do: {:error, :run_lost}
 
   defp format_error({:ok, result}), do: {:ok, result}
   defp format_error(:error), do: {:error, "a test file could not be loaded"}

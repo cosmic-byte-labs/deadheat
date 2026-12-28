@@ -50,6 +50,12 @@ defmodule Mix.Tasks.Deadheat.Test do
   does not mention the others. `setup_all` runs on each of these lanes, and a test
   that needs another test of the file to run before it can fail.
 
+  ## Running a lane again
+
+  A lane that failed in `pull` mode can be run again with the same run key, as GitHub's
+  "Re-run failed jobs" does. It repeats the batches it had claimed that did not pass,
+  and its fixed share if that did not pass. What passed does not run again.
+
   ## Umbrella projects
 
   Run `deadheat start` and `mix deadheat.test` in the directory of each
@@ -65,7 +71,7 @@ defmodule Mix.Tasks.Deadheat.Test do
   ## Seeing what a lane claims
 
   When `DEADHEAT_DEBUG` is set, a lane in `pull` mode prints a line to standard
-  error for each claim:
+  error for each claim, and for each batch that it repeats:
 
       deadheat: lane 1 at 12.3 s: claimed batch 7, files: 4, predicted 5000 ms, waited 210 ms, 9 active tasks on 16 schedulers
 

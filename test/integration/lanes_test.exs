@@ -8,6 +8,7 @@ defmodule Deadheat.LanesTest do
 
   import Deadheat.Test.Seed, only: [setup_suite: 1, hash: 2, holders: 2, set: 2, key: 2]
 
+  alias Deadheat.Store
   alias Deadheat.Test.Seed
   alias Deadheat.Test.TLS
 
@@ -17,6 +18,7 @@ defmodule Deadheat.LanesTest do
 
   @project Path.expand("../fixtures/suite", __DIR__)
   @build Path.expand("../../_build/fixture", __DIR__)
+  @cli Path.expand("../../cli", __DIR__)
 
   # Has test_paths: ["test", "integration"].
   @two_paths Path.expand("../fixtures/two_paths", __DIR__)
@@ -424,7 +426,7 @@ defmodule Deadheat.LanesTest do
       assert [ms] = lane_times(conn, suite)
       assert ms in 1..20_000
 
-      # Run again it passes, but without the batch that it held.
+      # Run again it passes, but without the batch that had passed.
       Redix.command!(conn, ["DEL", key(suite, "lane_ms")])
       assert [{_, 0}] = run_lanes(context, 1, env, files)
       assert hash(conn, key(run_key, "done")) == %{"b0" => "passed", "s1" => "passed"}
@@ -447,7 +449,8 @@ defmodule Deadheat.LanesTest do
       env = %{"DEADHEAT_BRANCH" => "main", "DEADHEAT_LANES" => "2", "DEADHEAT_DEBUG" => "1"}
       args = ["--max-cases", "1", @sync | List.flatten(batches)]
 
-      # Lane 2 has not started when lane 1 ends, nor when lane 1 is run again.
+      # Lane 2 has not started when lane 1 ends, nor when lane 1 is run again. All that
+      # lane 1 had to do has passed by then, so it runs nothing.
       for claims <- [
             ["claimed batch 0", "left the rest to the other lanes"],
             ["left the rest to the other lanes"]
@@ -458,6 +461,7 @@ defmodule Deadheat.LanesTest do
         assert [_] = Regex.scan(~r/^after_suite: /m, output)
         assert holders(conn, run_key) == %{"0" => "1"}
         assert hash(conn, key(run_key, "done")) == %{"b0" => "passed", "s1" => "passed"}
+        assert Enum.sort(runs(context)) == ["Suite.PlainATest", "Suite.SyncTest"]
       end
 
       assert {output, 0} = run_lane(context, 2, env, args)
@@ -624,6 +628,125 @@ defmodule Deadheat.LanesTest do
     end
   end
 
+  describe "a lane that is run again" do
+    @describetag :redis
+    # The first check may have to build the program.
+    @describetag timeout: 600_000
+
+    setup :setup_suite
+
+    test "repeats only the batch that failed", context do
+      %{conn: conn, suite: suite, run_key: run_key} = context
+      batches = [[@plain_b], [@failing, @plain_a], [@no_module]]
+      files = [@sync | List.flatten(batches)]
+      failed = key(suite, "branch:main:failed")
+      Seed.run(conn, run_key, batches: batches, shares: [[@sync]])
+      env = %{"DEADHEAT_BRANCH" => "main", "DEADHEAT_DEBUG" => "1"}
+
+      assert [{_, 2}] = run_lanes(context, 1, Map.put(env, "SUITE_FAIL", "1"), files)
+
+      assert hash(conn, key(run_key, "done")) ==
+               %{"b0" => "passed", "b1" => "failed", "b2" => "passed", "s1" => "passed"}
+
+      assert set(conn, failed) == [@failing]
+      refute Map.has_key?(hash(conn, key(suite, "durations")), @failing)
+
+      assert {report, 1} = check(context)
+      assert report =~ "3 batches: 1 failed, 0 not done\n  1 fixed share: 0 failed, 0 not done"
+      assert report =~ "batch 1, failed in lane 1:\n    #{@failing}\n    #{@plain_a}\n"
+
+      # So that a second time would show.
+      for key <- [key(suite, "lane_ms"), key(run_key, "lane_ms")],
+          do: assert(Redix.command!(conn, ["DEL", key]) == 1)
+
+      File.rm!(log(context))
+      assert [{output, 0}] = run_lanes(context, 1, env, files)
+      assert claims(output) == ["repeats batch 1", "no batch left"]
+      assert output =~ "ran 1 batch, 2 files"
+      assert output =~ "after_suite: 3 tests, 0 failed"
+      assert Enum.sort(runs(context)) == ["Suite.FailingTest", "Suite.PlainATest"]
+
+      assert hash(conn, key(run_key, "done")) == Map.new(~w(b0 b1 b2 s1), &{&1, "passed"})
+      assert set(conn, failed) == []
+      assert Map.has_key?(hash(conn, key(suite, "durations")), @failing)
+      assert hash(conn, key(run_key, "lane_ms")) == %{}
+      assert lane_times(conn, suite) == nil
+
+      assert {report, 0} = check(context)
+      assert report =~ "is complete: 3 batches and 1 fixed share passed"
+    end
+
+    test "runs what it had claimed when it died, then what nobody claimed", context do
+      %{conn: conn, suite: suite, run_key: run_key} = context
+      batches = [[@plain_a], [@plain_b], [@two_modules]]
+      files = [@sync, @grouped | List.flatten(batches)]
+      Seed.run(conn, run_key, batches: batches, shares: [[@sync], [@grouped]])
+
+      # Each lane died with a batch.
+      for {lane, index} <- [{1, 0}, {2, 1}],
+          do: assert({:ok, {:batch, ^index, _}} = Store.claim(conn, run_key, lane, 3))
+
+      env = %{"DEADHEAT_BRANCH" => "main", "DEADHEAT_LANES" => "2", "DEADHEAT_DEBUG" => "1"}
+      assert {output, 0} = run_lane(context, 1, env, files)
+      assert claims(output) == ["repeats batch 0", "claimed batch 2", "no batch left"]
+
+      assert Enum.sort(runs(context)) ==
+               ~w[Suite.PlainATest Suite.SyncTest Suite.TwoModulesTest.One Suite.TwoModulesTest.Two]
+
+      # The batch of the other lane stays with it.
+      assert {report, 1} = check(context)
+      assert report =~ "3 batches: 0 failed, 1 not done\n  2 fixed shares: 0 failed, 1 not done"
+      assert report =~ "batch 1, claimed by lane 2 but never finished"
+
+      File.rm!(log(context))
+      assert {output, 0} = run_lane(context, 2, env, files)
+      assert claims(output) == ["repeats batch 1", "no batch left"]
+      assert Enum.sort(runs(context)) == ["Suite.GroupedTest", "Suite.PlainBTest"]
+
+      assert {_report, 0} = check(context)
+      assert hash(conn, key(run_key, "lane_ms")) == %{}
+      assert lane_times(conn, suite) == nil
+    end
+
+    test "leaves a batch failed that fails again", context do
+      %{conn: conn, suite: suite, run_key: run_key} = context
+      Seed.run(conn, run_key, batches: [[@plain_b], [@failing]], shares: [[]])
+      env = %{"DEADHEAT_BRANCH" => "main", "SUITE_FAIL" => "1"}
+
+      for expected <- [["Suite.FailingTest", "Suite.PlainBTest"], ["Suite.FailingTest"]] do
+        assert [{_, 2}] = run_lanes(context, 1, env, [@plain_b, @failing])
+        assert Enum.sort(runs(context)) == expected
+        File.rm!(log(context))
+
+        assert hash(conn, key(run_key, "done")) ==
+                 %{"b0" => "passed", "b1" => "failed", "s1" => "passed"}
+
+        assert set(conn, key(suite, "branch:main:failed")) == [@failing]
+        assert {report, 1} = check(context)
+        assert report =~ "batch 1, failed in lane 1"
+      end
+    end
+
+    test "repeats only the share when that failed", context do
+      %{conn: conn, suite: suite, run_key: run_key} = context
+      files = [@plain_b, @sync, @failing]
+      Seed.run(conn, run_key, batches: [[@plain_b]], shares: [[@sync, @failing]])
+      env = %{"DEADHEAT_BRANCH" => "main"}
+
+      assert [{_, 2}] = run_lanes(context, 1, Map.put(env, "SUITE_FAIL", "1"), files)
+      assert hash(conn, key(run_key, "done")) == %{"b0" => "passed", "s1" => "failed"}
+      assert {report, 1} = check(context)
+      assert report =~ "the fixed share of lane 1, failed"
+
+      File.rm!(log(context))
+      assert [{output, 0}] = run_lanes(context, 1, env, files)
+      assert output =~ "ran 0 batches, 2 files"
+      assert Enum.sort(runs(context)) == ["Suite.FailingTest", "Suite.SyncTest"]
+      assert set(conn, key(suite, "branch:main:failed")) == []
+      assert {_report, 0} = check(context)
+    end
+  end
+
   test "static mode does not leave out a second test path", context do
     env = %{"DEADHEAT_MODE" => "static"}
     assert [{output, 1}] = run_lanes(context, 1, env, [], @two_paths)
@@ -760,6 +883,13 @@ defmodule Deadheat.LanesTest do
     mix(["deadheat.test" | args], env, project)
   end
 
+  # Runs `deadheat check`. Cargo builds the program when it is not up to date.
+  defp check(context) do
+    args = ["run", "--quiet", "--locked", "--", "check", "--mode", "pull"]
+    args = args ++ ["--run-key", context.run_key, "--redis-url", Seed.url()]
+    System.cmd("cargo", args, cd: @cli, env: outer_settings(), stderr_to_stdout: true)
+  end
+
   defp lane_times(conn, suite) do
     json = Redix.command!(conn, ["GET", key(suite, "lane_ms")])
     json && JSON.decode!(json)
@@ -773,11 +903,12 @@ defmodule Deadheat.LanesTest do
   end
 
   # `nil` unsets a variable, so nothing leaks in from the machine running this.
-  defp mix(args, env, project) do
-    outer = for {name, _} <- System.get_env(), name =~ ~r/^(DEADHEAT|GITHUB)_/, do: {name, nil}
+  defp outer_settings,
+    do: for({name, _} <- System.get_env(), name =~ ~r/^(DEADHEAT|GITHUB)_/, do: {name, nil})
 
+  defp mix(args, env, project) do
     env =
-      outer
+      outer_settings()
       |> Map.new()
       |> Map.merge(%{"MIX_ENV" => "test", "MIX_BUILD_PATH" => build(project)})
       |> Map.merge(env)

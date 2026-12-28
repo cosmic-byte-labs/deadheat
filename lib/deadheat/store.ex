@@ -90,6 +90,18 @@ defmodule Deadheat.Store do
           predicted_ms: non_neg_integer()
         }
 
+  @typedoc """
+  What an earlier attempt of a lane left behind. `held` are the indexes of the batches
+  that the lane has claimed and `replay` those of them that have not passed, both in
+  claim order. `again?` tells whether the lane claimed or finished anything before.
+  """
+  @type lane_state :: %{
+          held: [non_neg_integer()],
+          replay: [non_neg_integer()],
+          share_passed?: boolean(),
+          again?: boolean()
+        }
+
   @type scope :: :trusted | {:branch, String.t()}
 
   @typedoc "What a lane finishes: a claimed batch or its fixed share."
@@ -195,8 +207,8 @@ defmodule Deadheat.Store do
   @doc "Reads the description of a run and checks that this library understands its layout."
   @spec fetch_meta(conn(), run_key()) :: {:ok, meta()} | {:error, reason()}
   def fetch_meta(conn, run_key) do
-    with {:ok, fields} <- command(conn, ["HGETALL", run(run_key, "meta")]) do
-      case fields |> Enum.chunk_every(2) |> Map.new(&List.to_tuple/1) do
+    with {:ok, fields} <- fetch_hash(conn, run(run_key, "meta")) do
+      case fields do
         meta when meta == %{} -> {:error, :run_not_found}
         %{"layout" => @layout} = meta -> parse_meta(meta)
         meta -> {:error, {:unsupported_layout, meta["layout"]}}
@@ -215,12 +227,11 @@ defmodule Deadheat.Store do
     end
   end
 
-  @doc "Reads the predicted duration of each batch, in claim order."
-  @spec fetch_predictions(conn(), run_key()) :: {:ok, [non_neg_integer()]} | {:error, reason()}
-  def fetch_predictions(conn, run_key) do
+  @doc "Reads all batches, in claim order."
+  @spec fetch_plan(conn(), run_key()) :: {:ok, [batch()]} | {:error, reason()}
+  def fetch_plan(conn, run_key) do
     with {:ok, plan} <- command(conn, ["LRANGE", run(run_key, "plan"), 0, -1]),
-         {:ok, batches} <- parse_all(plan, &parse_batch(&1, "batch")),
-         do: {:ok, Enum.map(batches, & &1.predicted_ms)}
+         do: parse_all(plan, &parse_batch(&1, "batch"))
   end
 
   @doc """
@@ -270,15 +281,29 @@ defmodule Deadheat.Store do
     end
   end
 
-  @doc "Tells whether `lane` has claimed batches of the run, as when it is run again."
-  @spec holds_batches?(conn(), run_key(), lane()) :: {:ok, boolean()} | {:error, reason()}
-  def holds_batches?(conn, run_key, lane) do
-    lane = to_string(lane)
+  @doc "Reads what `lane` did in this run before, from which follows what it runs again."
+  @spec fetch_lane_state(conn(), run_key(), lane()) :: {:ok, lane_state()} | {:error, reason()}
+  def fetch_lane_state(conn, run_key, lane) do
+    with {:ok, holders} <- fetch_hash(conn, run(run_key, "holders")),
+         {:ok, done} <- fetch_hash(conn, run(run_key, "done")) do
+      holder = to_string(lane)
+      share = unit_id({:share, lane})
 
-    with {:ok, fields} <- command(conn, ["HGETALL", run(run_key, "holders")]) do
       # The value of a field "claim:<id>" is the index of a batch, not a lane.
-      held? = fn [field, value] -> value == lane and not String.starts_with?(field, "claim:") end
-      {:ok, fields |> Enum.chunk_every(2) |> Enum.any?(held?)}
+      held =
+        for {field, ^holder} <- holders, not String.starts_with?(field, "claim:") do
+          String.to_integer(field)
+        end
+
+      held = Enum.sort(held)
+
+      {:ok,
+       %{
+         held: held,
+         replay: Enum.reject(held, &(done[unit_id({:batch, &1})] == "passed")),
+         share_passed?: done[share] == "passed",
+         again?: held != [] or is_map_key(done, share)
+       }}
     end
   end
 
@@ -525,6 +550,11 @@ defmodule Deadheat.Store do
   defp eval(conn, script, keys, args), do: command(conn, eval_command(script, keys, args))
 
   defp eval_command(script, keys, args), do: ["EVAL", script, length(keys)] ++ keys ++ args
+
+  defp fetch_hash(conn, key) do
+    with {:ok, fields} <- command(conn, ["HGETALL", key]),
+         do: {:ok, fields |> Enum.chunk_every(2) |> Map.new(&List.to_tuple/1)}
+  end
 
   defp command(conn, command) do
     request(conn, fn -> Redix.command(conn, command, timeout: @timeout) end)

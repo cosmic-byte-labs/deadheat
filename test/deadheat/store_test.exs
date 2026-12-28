@@ -59,7 +59,7 @@ defmodule Deadheat.StoreTest do
     assert Store.format_error(reason) =~ "update deadheat"
   end
 
-  test "reads all shares and the predictions", %{conn: conn, run_key: run_key} do
+  test "reads all shares and all batches", %{conn: conn, run_key: run_key} do
     Seed.run(conn, run_key, [batches_ms: [900, 800], shares_ms: [70, 0]] ++ @two_batches)
 
     assert Store.fetch_shares(conn, run_key, 2) ==
@@ -70,10 +70,16 @@ defmodule Deadheat.StoreTest do
               ]}
 
     assert Store.fetch_shares(conn, run_key, 3) == {:error, :share_not_found}
-    assert Store.fetch_predictions(conn, run_key) == {:ok, [900, 800]}
+
+    assert Store.fetch_plan(conn, run_key) ==
+             {:ok,
+              [
+                %{files: ["test/a_test.exs"], predicted_ms: 900},
+                %{files: ["test/b_test.exs", "test/c_test.exs"], predicted_ms: 800}
+              ]}
 
     Redix.command!(conn, ["RPUSH", key(run_key, "plan"), "{}"])
-    assert Store.fetch_predictions(conn, run_key) == {:error, {:malformed, "batch"}}
+    assert Store.fetch_plan(conn, run_key) == {:error, {:malformed, "batch"}}
   end
 
   test "reads the pieces of split files", %{conn: conn, run_key: run_key} do
@@ -271,13 +277,43 @@ defmodule Deadheat.StoreTest do
     assert Redix.command!(conn, ["TTL", key(suite, "lane_ms")]) == -1
   end
 
-  test "tells which lane holds batches", %{conn: conn, run_key: run_key} do
+  test "tells which of a lane's batches have not passed", %{conn: conn, run_key: run_key} do
+    # More than ten, so that the order of the numbers is not that of their digits.
+    Seed.run(conn, run_key, batches: for(n <- 0..11, do: ["#{n}"]), shares: [[], []])
+    fresh = %{held: [], replay: [], share_passed?: false, again?: false}
+    assert Store.fetch_lane_state(conn, run_key, 1) == {:ok, fresh}
+
+    # The claims of lane 2 keep the numbers 0 to 11, which are batches and not lanes.
+    for _ <- 0..11, do: {:ok, {:batch, _, _}} = Store.claim(conn, run_key, 2, 12)
+    assert Store.fetch_lane_state(conn, run_key, 1) == {:ok, fresh}
+
+    for index <- 0..11, index not in [2, 5, 10] do
+      assert Store.done(conn, run_key, {:batch, index}, 2, :passed) == {:ok, :applied}
+    end
+
+    # Batches 2 and 10 have no marker.
+    assert Store.done(conn, run_key, {:batch, 5}, 2, :failed) == {:ok, :applied}
+
+    assert Store.fetch_lane_state(conn, run_key, 2) ==
+             {:ok,
+              %{
+                held: Enum.to_list(0..11),
+                replay: [2, 5, 10],
+                share_passed?: false,
+                again?: true
+              }}
+  end
+
+  test "tells whether a lane's share has passed", %{conn: conn, run_key: run_key} do
     Seed.run(conn, run_key, @two_batches)
-    assert Store.holds_batches?(conn, run_key, 2) == {:ok, false}
-    # The claims of lane 2 keep the numbers 0 and 1, which are batches and not lanes.
-    for _ <- 1..2, do: Store.claim(conn, run_key, 2, 2)
-    assert Store.holds_batches?(conn, run_key, 1) == {:ok, false}
-    assert Store.holds_batches?(conn, run_key, 2) == {:ok, true}
+    state = %{held: [], replay: [], share_passed?: false, again?: true}
+
+    assert Store.done(conn, run_key, {:share, 1}, 1, :failed) == {:ok, :applied}
+    assert Store.fetch_lane_state(conn, run_key, 1) == {:ok, state}
+    assert Store.fetch_lane_state(conn, run_key, 2) == {:ok, %{state | again?: false}}
+
+    assert Store.done(conn, run_key, {:share, 1}, 1, :passed) == {:ok, :applied}
+    assert Store.fetch_lane_state(conn, run_key, 1) == {:ok, %{state | share_passed?: true}}
   end
 
   test "updates the failed set of a branch", %{conn: conn, suite: suite} do
@@ -347,12 +383,13 @@ defmodule Deadheat.StoreTest do
     assert Redix.command!(conn, ["GET", key(run_key, "next")]) == "2"
   end
 
-  test "a lane that is run again is not given the batches it held", context do
+  test "a lane that is run again finds the batches it held, but not by claiming", context do
     %{conn: conn, run_key: run_key} = context
     Seed.run(conn, run_key, @two_batches)
     assert Store.claim(conn, run_key, 1, 2) == {:ok, @batch_0}
 
     {:ok, again} = Store.connect(Seed.url())
+    assert {:ok, %{replay: [0]}} = Store.fetch_lane_state(again, run_key, 1)
     assert Store.claim(again, run_key, 1, 2) == {:ok, @batch_1}
     assert Store.claim(again, run_key, 1, 2) == {:ok, :finished}
   end

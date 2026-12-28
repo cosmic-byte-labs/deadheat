@@ -130,7 +130,11 @@ defmodule Deadheat.Lane.Tracker do
   @spec finish(pid()) :: :ok | {:error, error()}
   def finish(tracker), do: GenServer.call(tracker, :finish, :infinity)
 
-  @doc "Marks the share passed if it did. To be called when the callbacks have run."
+  @doc """
+  Marks the share passed if it did. To be called when the callbacks have run.
+
+  Does nothing when the share was not loaded, as it had passed in an earlier attempt.
+  """
   @spec confirm_share(pid()) :: :ok | {:error, error()}
   def confirm_share(tracker), do: GenServer.call(tracker, :confirm_share, :infinity)
 
@@ -205,7 +209,7 @@ defmodule Deadheat.Lane.Tracker do
 
   defp refuse_unfinished(state), do: state
 
-  # Refused when the lane is run again and its share passed before.
+  # Refused when it did apply but the answer was lost, so that it was sent again.
   defp confirm(store, %{lane: lane} = config) do
     with {:ok, _} <- Store.done(store, config.run_key, {:share, lane}, lane, :passed), do: :ok
   end

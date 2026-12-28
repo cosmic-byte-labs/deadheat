@@ -12,12 +12,11 @@ layout version together.
 
 Built: the planner, `deadheat start`, `deadheat check`, the lane run on
 ExUnit with pulled async files and fixed shares, durations and failures
-written back, long sync files split by test, failures first, the static
-fallback.
+written back, long sync files split by test, failures first, replay on a
+lane that is run again, the static fallback.
 
-Not built yet: leases and re-claiming from lost lanes, replay on a
-restarted lane, the stop rule, the gate, the setup task, Redis Cluster
-testing.
+Not built yet: leases and re-claiming from lost lanes, the stop rule, the
+gate, the setup task, Redis Cluster testing.
 
 ## Names
 
@@ -152,7 +151,8 @@ a lane with a heavier share than others (see "Level lanes"). Answers
 
 The claim is `claim:` and a random ID, new for each claim and the same when
 a claim is sent again. The same claim always gets the same batch. A lane that
-is run again makes new claims, so it is not given the batches it held before.
+is run again makes new claims, which never give it a batch that it held before.
+It finds those in `R:holders` (see "Run a lane again").
 
 ```lua
 local next = redis.call('GET', KEYS[2])
@@ -214,9 +214,10 @@ When none does, because it died, never started or was left out on purpose, the
 batches that the heavier lanes left stay unclaimed and `deadheat check` fails.
 
 Running a lane without a limit again, with the same run key, then claims them.
-Running a heavier lane again does not: its limit is the same as before. A batch
-that a dead lane had already claimed stays lost, as leases are not built, and
-takes a new run.
+Running a heavier lane again does not: its limit is the same as before, also when
+its share has passed and is skipped. A batch that a dead lane had already claimed
+runs when that lane is run again. No other lane takes it over, as leases are not
+built.
 
 Lanes are expected to have the same number of cores. The planner deals sync files and
 async groups equally over the lanes, and the limit takes `max_cases` to be the same on
@@ -228,6 +229,35 @@ What the rule does not see: lanes of different speed or `max_cases`, async
 groups that run at the same time (the share is then lighter than predicted),
 `setup_all` and new tests of split files (the share is then heavier),
 and sync files that are pulled because their kind is unknown.
+
+### Run a lane again
+
+A lane can be run again with the same run key, as GitHub's "Re-run failed jobs"
+does: the start job is not run again, and its outputs stay the same. One rule says
+what the lane then repeats:
+
+> A batch or fixed share that belongs to the lane runs if and only if it is not
+> `passed` in `R:done`.
+
+The batches of a lane are those that `R:holders` names it for. Before its first claim
+a lane reads `R:holders` and `R:done`. Then it
+
+1. loads its fixed share, unless `s<lane>` is `passed`;
+2. loads its batches that are `failed` or have no marker, in claim order and each
+   when it would otherwise claim another;
+3. claims on with its limit. After an attempt that got to its end this lane finds
+   nothing left to claim. One that died may have left batches.
+
+A lane that runs for the first time holds nothing and starts with 3 after its share.
+
+A unit is repeated whole: all files of a batch, and all files and pieces of a share.
+When it passes, its history is written as after a first pass, so its files leave
+the branch's failed set. What passed before is not loaded, and its marker and
+history stay as they are. The `after_suite` callbacks run once more, at the end. A lane
+that is run again records no time (see "Record lane times").
+
+Nothing keeps two attempts of one lane from running at the same time. Both then run
+the same batches, and the first to pass one marks it.
 
 ### Done
 
@@ -367,11 +397,13 @@ A lane records no time when that would say too little:
 
 - when it did not get to the end of its tests, because it died or because a test
   module never finished;
-- when it had claimed batches of this run before it started, as `R:holders` tells.
-  It is then run again, and does not get those batches a second time. A lane that is
-  run again and had claimed none does all its work again, and records it.
+- when it is run again, which it is when `R:holders` names it for a batch or `R:done`
+  has its share, passed or failed. It then runs only what had not passed. A lane that
+  died before it had claimed or finished anything does all its work when it is run
+  again, and records its time.
 
-A run with such a lane leaves `S:lane_ms` as it was.
+The time of an earlier attempt that got to the end of its tests stays and counts. A run
+in which a lane has recorded none leaves `S:lane_ms` as it was.
 
 Failed tests do not keep a lane from recording its time, or a suite with one unreliable
 test would never have any. They do not end the suite early: a lane sets ExUnit's
@@ -392,19 +424,17 @@ failed, with its files and the lane that holds it, if any. A piece is named by i
 file. A batch that no lane
 holds was left to a lane that did not finish (see "Level lanes").
 
-A `failed` batch fails the check because a lane that is run again does not
-run its batches again: they are already claimed, and replay is not built.
-Without this rule, running the failed lane again would turn the run green
-with the failing tests never run. Until replay exists, a run with a failed
-batch stays red until all jobs are run again, which makes a new run key.
-A failed fixed share is different: its lane runs it again and can replace
-`failed` with `passed`.
+A `failed` batch or share fails the check until its lane is run again and it
+passes: only then does `passed` replace `failed` (see "Run a lane again"). So the
+run turns green only when every batch and share has passed at least once, and
+running just the failed lanes again is enough for that. The check must run after them.
 
 This holds for a share that failed because of an `after_suite` callback too.
-The callbacks then run again, but after the share only: what one of them found
-wrong after a batch may not show again. Run all jobs again to be sure. And as a
-passed marker never changes, a callback that fails only when a lane is run again
-after its share had passed fails the lane but not the check.
+The callbacks then run again, but only after what the lane repeats: what one of them
+found wrong after a batch that had passed may not show again. Run all jobs again to
+be sure. And as a passed marker never changes, a callback that fails only when a lane
+is run again after its share had passed fails the lane but not the check, also when
+the lane repeated batches before it.
 
 ## The planner
 
@@ -547,7 +577,8 @@ The lane run is `mix deadheat.test`. It reads `DEADHEAT_MODE`,
 `DEADHEAT_RUN_KEY`, `DEADHEAT_LANE`, `DEADHEAT_LANES`,
 `DEADHEAT_REDIS_URL`, `DEADHEAT_SUITE`, `DEADHEAT_BRANCH` (with the same
 fallbacks as above) and `DEADHEAT_TRUSTED_BRANCH` (default `main`).
-With `DEADHEAT_DEBUG` set it prints a line for every claim.
+With `DEADHEAT_DEBUG` set it prints a line for every claim and for every batch that
+it repeats.
 
 At the root of an umbrella the lane refuses to run: each application is a
 suite of its own, with its own start, lanes and check. Lanes of one run

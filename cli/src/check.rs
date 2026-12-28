@@ -109,21 +109,21 @@ fn verify(run_key: &str, run: &Run) -> Result<String, Error> {
          {shares_text}: {failed_shares} failed, {missing_shares} not done\n{failed}{missing}"
     );
     if failed_batches > 0 {
-        report += "\nTests failed in the lanes named above; see their logs. Running only a failed \
-                   lane again\nwill not run its batches again, because they are already claimed: \
-                   all jobs must be run again.\n";
+        report += "\nTests failed in the lanes named above; see their logs. Running the job of a \
+                   failed lane\nagain repeats its failed and unfinished batches, and its fixed share \
+                   if that failed.\n";
     }
     if failed_shares > 0 {
         report += "\nA fixed share fails when its tests do, when an ExUnit.after_suite callback of \
                    its lane does\nnot return, or when a test module of its lane never finished; \
-                   see the log of the lane. A\nlane that is run again runs its fixed share and \
-                   the callbacks again, but not its batches.\n";
+                   see the log of the lane. A\nlane that is run again repeats its fixed share if \
+                   that failed, its failed and unfinished\nbatches, and the callbacks.\n";
     }
     if missing_batches + missing_shares > 0 {
         report += "\nWork is not done. If check ran before all lanes had ended, they may still be \
                    running.\nOtherwise a lane crashed, timed out, was cancelled or never started; \
-                   see its log. A batch\nthat a lane has claimed is not run again when only that \
-                   lane is run again: all jobs must\nbe run again.\n";
+                   see its log. A batch\nthat a lane has claimed runs when the job of that \
+                   lane is run again. No other lane takes it\nover.\n";
     }
     if unclaimed {
         report += "\nA batch that no lane has claimed runs when the lanes whose fixed share never \
@@ -216,8 +216,8 @@ mod tests {
   batch 1, failed in lane 2:
     test/b_test.exs
 
-Tests failed in the lanes named above; see their logs. Running only a failed lane again
-will not run its batches again, because they are already claimed: all jobs must be run again."
+Tests failed in the lanes named above; see their logs. Running the job of a failed lane
+again repeats its failed and unfinished batches, and its fixed share if that failed."
         );
 
         let mut run = complete();
@@ -233,7 +233,8 @@ will not run its batches again, because they are already claimed: all jobs must 
 
 A fixed share fails when its tests do, when an ExUnit.after_suite callback of its lane does
 not return, or when a test module of its lane never finished; see the log of the lane. A
-lane that is run again runs its fixed share and the callbacks again, but not its batches."
+lane that is run again repeats its fixed share if that failed, its failed and unfinished
+batches, and the callbacks."
         );
     }
 
@@ -284,8 +285,8 @@ lane that is run again runs its fixed share and the callbacks again, but not its
 
 Work is not done. If check ran before all lanes had ended, they may still be running.
 Otherwise a lane crashed, timed out, was cancelled or never started; see its log. A batch
-that a lane has claimed is not run again when only that lane is run again: all jobs must
-be run again.
+that a lane has claimed runs when the job of that lane is run again. No other lane takes it
+over.
 
 A batch that no lane has claimed runs when the lanes whose fixed share never finished are
 run again. A lane with a heavier fixed share than others leaves batches to them and does

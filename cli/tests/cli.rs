@@ -624,7 +624,8 @@ fn check_fails_until_everything_is_done() {
         report.contains("batch 0, failed in lane 2:\n    test/a_test.exs"),
         "{report}"
     );
-    assert!(report.contains("all jobs must be run again"), "{report}");
+    let hint = "again repeats its failed and unfinished batches";
+    assert!(report.contains(hint), "{report}");
 
     let _: () = store.connection.hset(&done_key, "b0", "passed").unwrap();
     let output = project.check(&store.url);

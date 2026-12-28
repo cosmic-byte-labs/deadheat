@@ -55,8 +55,10 @@ For a 10-lane suite of about 11,000 files with even fixed shares this is roughly
   counter instead of silently running the wrong files.
 - **Completeness check.** Each batch is marked done. A final step fails the
   run if any batch was never claimed or never finished, and names it.
-- **Replay.** Claims belong to a lane, not a machine. Restarting a lane reruns
-  exactly the batches it claimed and never touches the counter.
+- **Replay.** Claims belong to a lane, not a machine. A lane that is run again, as
+  with GitHub's "Re-run failed jobs", repeats the batches it claimed that did not
+  pass, and its fixed share if that did not pass. What passed does not run again. It
+  then claims what no lane has claimed yet, if anything.
 - **One mode per run.** Whether a run pulls or falls back to a static split is
   decided once, before the lanes start. A lane that loses the counter mid-run
   fails loudly.
@@ -91,7 +93,7 @@ So Deadheat splits a file only when that can make the run shorter: when the file
 longer than the lanes took. There is no time to set. The decision is one run behind: it
 uses the median over the lanes of the last run in which every lane ran all its work to
 the end, scaled when the number of lanes has changed. Failed tests do not matter, but a
-lane that broke off or that was run again after it had claimed batches does. Until
+lane that broke off does, also when it is run again after it had claimed batches. Until
 there is such a run nothing is split. `deadheat start` prints the time it used and how
 many files it split.
 

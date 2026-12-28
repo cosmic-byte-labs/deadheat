@@ -101,7 +101,7 @@ about the same time. It earns its keep when a run doesn't go to plan.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/how-it-works-dark.svg">
-  <img src="docs/images/how-it-works.svg" alt="The start step writes a plan to the store, lanes claim batches from it and write results back, and the check step reads the store">
+  <img src="docs/images/how-it-works.svg" alt="Three steps beside the store. One: deadheat start reads timings from earlier runs and writes the plan. Two: every lane takes the next batch of tests from the plan and reports results. Three: deadheat check reads the plan and the results and fails the build if a test file never ran.">
 </picture>
 
 *The plan is made once and kept in the store. Lanes only take from it. Nothing

@@ -43,13 +43,10 @@ will land where. Deadheat doesn't need to.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/faster-machine-dark.svg">
-  <img src="docs/images/faster-machine.svg" alt="Example: with one faster machine a fixed split still ends after 11:42 minutes and Deadheat after 10:44">
+  <img src="docs/images/faster-machine.svg" alt="Example: with two faster machines a fixed split still ends after 11:42 minutes and Deadheat after 9:57">
 </picture>
 
-*Example: one lane lands on a newer machine with the same core count. Under a
-fixed split it finishes its quarter of the tests early and the extra speed goes unused. With
-Deadheat it frees its cores sooner, claims more tests, and shortens the whole
-run.*
+*Example: two of the four lanes land on newer machines with the same core count. Under a fixed split they finish their quarter of the tests early and the extra speed goes unused. With Deadheat they free their cores sooner, claim more tests, and shorten the whole run.*
 
 ### When a lane starts late
 

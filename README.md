@@ -11,7 +11,10 @@ A parallel test run is only as fast as its slowest machine. Deadheat lets every
 CI machine pull tests as it goes: a slow or late machine runs fewer, a fast one
 runs more, and all of them finish together.
 
-Elixir and ExUnit · one Redis or Valkey · no service to run
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/facts-dark.svg">
+  <img src="docs/images/facts.svg" width="477" height="26" alt="Elixir and ExUnit · one Redis or Valkey · no service to run">
+</picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/slow-machine-dark.svg">

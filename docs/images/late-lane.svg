@@ -1,17 +1,18 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 312" width="720" height="312" role="img" aria-label="Example: with one lane starting 60 seconds late a fixed split ends after 405 seconds and Deadheat after 375">
 <title>Example: with one lane starting 60 seconds late a fixed split ends after 405 seconds and Deadheat after 375</title>
-<style>svg{color:#1f2328;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif}text{fill:#1f2328;font-size:12px}.t{font-weight:600;font-size:13px}.m{fill:#59636e}.a{fill:#2b2a7a}.s{fill:#d5412c}.b{fill:#aeb6c4}.in{fill:#ffffff;font-weight:600}.ta{fill:#2b2a7a;font-weight:600}.ts{fill:#d5412c;font-weight:600}.ln{stroke:#1f2328;stroke-width:1;fill:none}.ax{stroke:#d1d9e0;stroke-width:1}.end{stroke:#1f2328;stroke-width:1.5;stroke-dasharray:4 3}.box{fill:none;stroke:#1f2328;stroke-width:1.2}.store{fill:#f6f8fa;stroke:#1f2328;stroke-width:1.2}.head{fill:#1f2328}</style>
-<text class="t" x="0" y="14">Fixed split, decided before the run</text>
+<style>svg{color:#1f2328;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif}text{fill:#1f2328;font-size:12px}.t{font-weight:600;font-size:13px}.m{fill:#59636e}.a{fill:#2b2a7a}.s{fill:#d5412c}.b{fill:#aeb6c4}.in{fill:#ffffff;font-weight:600}.ta{fill:#2b2a7a;font-weight:600}.ts{fill:#d5412c;font-weight:600}.ln{stroke:#1f2328;stroke-width:1;fill:none}.ax{stroke:#d1d9e0;stroke-width:1}.end{stroke:#1f2328;stroke-width:1.5;stroke-dasharray:4 3}.box{fill:none;stroke:#1f2328;stroke-width:1.2}.store{fill:#f6f8fa;stroke:#1f2328;stroke-width:1.2}.head{fill:#1f2328}.wt{stroke:#59636e;stroke-width:1.5;stroke-dasharray:2 3}</style>
+<line class="wt" x1="462" y1="10" x2="486" y2="10"/><text class="m" x="492" y="14">machine has not started yet</text>
+    <text class="t" x="0" y="14">Fixed split, decided before the run</text>
     <text x="112" y="39" text-anchor="end">lane 1</text><rect class="b" x="120.0" y="28" width="348.0" height="14" rx="2"/><text class="m" x="474.0" y="39">348 s</text>
     <text x="112" y="61" text-anchor="end">lane 2</text><rect class="b" x="120.0" y="50" width="331.0" height="14" rx="2"/><text class="m" x="457.0" y="61">331 s</text>
     <text x="112" y="83" text-anchor="end">lane 3</text><rect class="b" x="120.0" y="72" width="342.0" height="14" rx="2"/><text class="m" x="468.0" y="83">342 s</text>
-    <text class="ts" x="112" y="105" text-anchor="end">lane 4 (late)</text><rect class="s" x="180.0" y="94" width="345.0" height="14" rx="2"/><text class="ts" x="531.0" y="105">405 s</text>
+    <text class="ts" x="112" y="105" text-anchor="end">lane 4 (late)</text><line class="wt" x1="120" y1="101" x2="178" y2="101"/><rect class="s" x="180.0" y="94" width="345.0" height="14" rx="2"/><text class="ts" x="531.0" y="105">405 s</text>
 
     <text class="t" x="0" y="148">Deadheat, lanes pull as they go</text>
     <text x="112" y="173" text-anchor="end">lane 1</text><rect class="a" x="120.0" y="162" width="375.0" height="14" rx="2"/><text class="in" x="489.0" y="173" text-anchor="end">375 s</text>
     <text x="112" y="195" text-anchor="end">lane 2</text><rect class="a" x="120.0" y="184" width="358.0" height="14" rx="2"/><text class="in" x="472.0" y="195" text-anchor="end">358 s</text>
     <text x="112" y="217" text-anchor="end">lane 3</text><rect class="a" x="120.0" y="206" width="348.0" height="14" rx="2"/><text class="in" x="462.0" y="217" text-anchor="end">348 s</text>
-    <text x="112" y="239" text-anchor="end">lane 4 (late)</text><rect class="a" x="180.0" y="228" width="293.0" height="14" rx="2"/><text class="in" x="467.0" y="239" text-anchor="end">353 s</text>
+    <text x="112" y="239" text-anchor="end">lane 4 (late)</text><line class="wt" x1="120" y1="235" x2="178" y2="235"/><rect class="a" x="180.0" y="228" width="293.0" height="14" rx="2"/><text class="in" x="467.0" y="239" text-anchor="end">353 s</text>
 
     <line class="end" x1="525.0" y1="112" x2="525.0" y2="262"/>
     <line class="end" x1="495.0" y1="246" x2="495.0" y2="262"/>

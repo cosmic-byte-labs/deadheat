@@ -22,7 +22,8 @@ Elixir and ExUnit · one Redis or Valkey · no service to run
 
 *Example: four lanes, one of them on a slower machine. A fixed split hands it a
 quarter of the tests regardless, so three machines sit idle while the run waits
-on the fourth. With Deadheat the slow machine runs fewer tests, the others absorb the
+on the fourth. The machines also come up at different moments, as they do in
+practice. With Deadheat the slow machine runs fewer tests, the others absorb the
 difference, and all four finish close together.*
 
 ## Where it pays off

@@ -15,7 +15,7 @@ allow = [
 ]
 
 [licenses.private]
-# The program itself is not published and has no license yet.
+# The program itself is not published to a registry.
 ignore = true
 
 [bans]

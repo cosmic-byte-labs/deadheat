@@ -3,6 +3,8 @@ name = "deadheat"
 version = "0.1.0"
 edition = "2024"
 description = "Plans a test run for parallel CI lanes and checks that all of it was done"
+license = "Apache-2.0"
+repository = "https://github.com/cosmic-byte-labs/deadheat"
 publish = false
 
 [dependencies]

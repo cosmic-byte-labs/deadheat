@@ -156,9 +156,8 @@ You need three things:
 
 - Elixir 1.20 or later.
 - The `deadheat` program. It is a single file with nothing to install beside
-  it: download it from the
-  [releases page](https://github.com/cosmic-byte-labs/deadheat/releases) in
-  your CI job.
+  it. The [releases page](https://github.com/cosmic-byte-labs/deadheat/releases)
+  has it for Linux on x86-64 and on arm64.
 - A [Redis](https://redis.io) server, version 5 or later, or a
   [Valkey](https://valkey.io) server, that all CI jobs of a run can reach.
   Both are small in-memory databases, and most cloud providers offer one as a
@@ -168,7 +167,15 @@ You need three things:
 Add the library to the test dependencies:
 
 ```elixir
-{:deadheat, "~> 0.1", only: :test}
+{:deadheat, github: "cosmic-byte-labs/deadheat", tag: "v0.1.0", only: :test}
+```
+
+Download the program in the CI jobs that plan and check the run:
+
+```sh
+curl -fsSL -o deadheat https://github.com/cosmic-byte-labs/deadheat/releases/download/v0.1.0/deadheat-x86_64-linux
+chmod +x deadheat
+sudo mv deadheat /usr/local/bin/
 ```
 
 Then change the CI workflow in three places:
@@ -243,3 +250,7 @@ Version 0.1. Deadheat works with Elixir and ExUnit; other test runners may
 follow. The way the plan and the results are kept in the store is written down
 in [docs/store.md](docs/store.md) and has a version number, so a later release
 can change it without mixing up runs.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).

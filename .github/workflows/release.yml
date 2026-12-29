@@ -1,0 +1,100 @@
+name: Release
+
+# Pushing a tag such as v0.1.0 builds the deadheat program for Linux on x86-64
+# and arm64 and attaches both files to a GitHub release. The tag has to match
+# the version in mix.exs and cli/Cargo.toml and have a section in CHANGELOG.md.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  draft:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag matches the versions
+        run: |
+          version="${TAG#v}"
+          grep -qx "version = \"$version\"" cli/Cargo.toml
+          grep -q "^      version: \"$version\",$" mix.exs
+          grep -q "^## $version " CHANGELOG.md
+
+      # A draft, so that nobody sees the release before both files are attached.
+      - name: Create the draft release
+        run: |
+          version="${TAG#v}"
+          awk -v v="$version" '/^## /{on = ($2 == v); next} on' CHANGELOG.md > notes.md
+          gh release create "$TAG" --draft --verify-tag --title "Deadheat $version" --notes-file notes.md
+
+  build:
+    needs: draft
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            file: deadheat-x86_64-linux
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            file: deadheat-aarch64-linux
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Linked against musl, so the file also runs on Alpine and on old systems.
+      - name: Install stable Rust and musl
+        run: |
+          rustup toolchain install stable --profile minimal --target "$TARGET"
+          rustup default stable
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends musl-tools
+        env:
+          TARGET: ${{ matrix.target }}
+
+      - name: Build
+        working-directory: cli
+        run: cargo build --locked --release --target "$TARGET"
+        env:
+          TARGET: ${{ matrix.target }}
+
+      - name: Check and attach the file
+        run: |
+          cp "cli/target/$TARGET/release/deadheat" "$FILE"
+          test "$(./"$FILE" --version)" = "deadheat ${TAG#v}"
+          sha256sum "$FILE" > "$FILE.sha256"
+          gh release upload "$TAG" "$FILE" "$FILE.sha256"
+        env:
+          TARGET: ${{ matrix.target }}
+          FILE: ${{ matrix.file }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the release
+        run: gh release edit "$TAG" --draft=false

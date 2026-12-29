@@ -13,7 +13,7 @@ runs more, and all of them finish together.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/facts-dark.svg">
-  <img src="docs/images/facts.svg" width="477" height="26" alt="Elixir and ExUnit · one Redis or Valkey · no service to run">
+  <img src="docs/images/facts.svg" width="527" height="26" alt="Elixir and ExUnit · one Redis or Valkey server · no service to run">
 </picture>
 
 <picture>
@@ -152,11 +152,18 @@ drives ExUnit, and the limits of splitting a file, are in
 
 ## Quick start
 
-You need Elixir 1.20 or later, one Redis 5 or Valkey that the CI jobs can reach,
-and the `deadheat` program. It is a single file with nothing to install beside
-it: download it from the
-[releases page](https://github.com/cosmic-byte-labs/deadheat/releases) in your
-CI job.
+You need three things:
+
+- Elixir 1.20 or later.
+- The `deadheat` program. It is a single file with nothing to install beside
+  it: download it from the
+  [releases page](https://github.com/cosmic-byte-labs/deadheat/releases) in
+  your CI job.
+- A [Redis](https://redis.io) server, version 5 or later, or a
+  [Valkey](https://valkey.io) server, that all CI jobs of a run can reach.
+  Both are small in-memory databases, and most cloud providers offer one as a
+  managed service. Deadheat uses it as its store: the place where the plan,
+  the results and the timings are kept.
 
 Add the library to the test dependencies:
 
